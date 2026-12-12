@@ -1,6 +1,7 @@
 """Product page fetcher: name, price, materials and every colourway with an image.
 
-Order: plain HTTP + JSON-LD -> OpenGraph -> browserless-rendered HTML + JSON-LD.
+Order: guarded HTTP + JSON-LD -> OpenGraph -> browserless-rendered HTML + JSON-LD.
+Every URL goes through app.safefetch; browserless only gets URLs that passed the same check.
 """
 from __future__ import annotations
 
@@ -13,15 +14,25 @@ from urllib.parse import urljoin
 
 import httpx
 
+from . import safefetch
 from .config import get_settings
 
 log = logging.getLogger(__name__)
 
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-HEADERS = {"User-Agent": UA, "Accept-Language": "en-IE,en;q=0.9",
-           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
-MAX_IMAGE_BYTES = 12 * 1024 * 1024
+# Belt and braces for browserless: refuse sub-requests to obviously internal targets by URL.
+# (Names that only resolve to private addresses are why browserless sits on its own network.)
+BROWSERLESS_REJECT = [
+    r"^(?!https?://)",                                     # file:, data:, chrome:, ...
+    r"^https?://[^/]*@",                                    # credentials
+    r"^https?://(localhost|[^/.:]+)(:\d+)?(/|$)",           # localhost and single-label names (postgres, litellm)
+    r"^https?://[^/]*\.(local|internal|lan|home\.arpa|ts\.net)(:\d+)?(/|$)",
+    r"^https?://(10|127|0)\.",
+    r"^https?://169\.254\.",
+    r"^https?://192\.168\.",
+    r"^https?://172\.(1[6-9]|2\d|3[01])\.",
+    r"^https?://100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.",   # CGNAT, incl. Tailscale
+    r"^https?://\[",                                        # any IPv6 literal
+]
 
 _LDJSON = re.compile(r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", re.S | re.I)
 _META = re.compile(r"<meta\s+[^>]*?(?:property|name)=[\"']([^\"']+)[\"'][^>]*?content=[\"']([^\"']*)[\"']", re.I)
@@ -40,7 +51,7 @@ class FetchedProduct:
     url: str
     product: dict = field(default_factory=dict)
     colourways: list[Colourway] = field(default_factory=list)
-    status: str = "failed"  # complete | partial | failed
+    status: str = "failed"  # complete | partial | failed | blocked
     error: str | None = None
     via: str | None = None
 
@@ -186,40 +197,46 @@ def _parse(page: str, url: str) -> tuple[dict, list[Colourway], str]:
 
 
 async def _rendered(url: str) -> str | None:
+    """HTML rendered by browserless. Only called with a URL that already passed the guard."""
     s = get_settings()
     if not s.browserless_url:
         return None
+    url = await safefetch.check_public(url)
     params = {"token": s.browserless_token} if s.browserless_token else {}
-    async with httpx.AsyncClient(timeout=60) as c:
-        r = await c.post(f"{s.browserless_url.rstrip('/')}/content", params=params,
-                         json={"url": url, "gotoOptions": {"waitUntil": "networkidle2", "timeout": 45000}})
+    body = {"url": url, "rejectRequestPattern": BROWSERLESS_REJECT,
+            "gotoOptions": {"waitUntil": "networkidle2", "timeout": 20000}}
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as c:
+        r = await c.post(f"{s.browserless_url.rstrip('/')}/content", params=params, json=body)
         if r.status_code >= 400:
             log.warning("browserless %s for %s", r.status_code, url)
             return None
-        return r.text
+        return r.text[: safefetch.PAGE_CAP]
 
 
 async def fetch_product(url: str) -> FetchedProduct:
     fp = FetchedProduct(url=url)
     page = None
     try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=HEADERS) as c:
-            r = await c.get(url)
-            if r.status_code < 400:
-                page, url = r.text, str(r.url)
-            else:
-                fp.error = f"shop returned {r.status_code}"
-    except httpx.HTTPError as e:
-        fp.error = f"couldn't reach the shop: {e}"
+        r = await safefetch.fetch(url)
+        if r.status < 400:
+            page, url = r.text, r.url
+        else:
+            fp.error = f"shop returned {r.status}"
+    except safefetch.FetchBlocked as e:
+        fp.error = f"refused: {e}"
+        fp.status = "blocked"
+        return fp  # never hand a refused URL to browserless
+    except safefetch.FetchFailed as e:
+        fp.error = f"couldn't fetch the page: {e}"
     if page:
         fp.product, fp.colourways, fp.via = _parse(page, url)
     # One colour or nothing found often means the colour swatches are rendered by JS.
     if _status(fp.colourways) == "failed" or len(fp.colourways) <= 1:
         try:
             rendered = await _rendered(url)
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, safefetch.FetchBlocked, safefetch.FetchFailed) as e:
             rendered = None
-            log.warning("browserless failed: %s", e)
+            log.warning("browserless skipped: %s", e)
         if rendered:
             p, cws, via = _parse(rendered, url)
             if len([c for c in cws if c.image_url]) > len([c for c in fp.colourways if c.image_url]):
@@ -228,15 +245,3 @@ async def fetch_product(url: str) -> FetchedProduct:
     if fp.status == "failed" and not fp.error:
         fp.error = "no product data or images found on the page"
     return fp
-
-
-async def download(url: str) -> bytes:
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=HEADERS) as c:
-        async with c.stream("GET", url) as r:
-            r.raise_for_status()
-            buf = bytearray()
-            async for chunk in r.aiter_bytes():
-                buf.extend(chunk)
-                if len(buf) > MAX_IMAGE_BYTES:
-                    raise ValueError("image too large")
-    return bytes(buf)

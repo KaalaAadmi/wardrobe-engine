@@ -5,17 +5,23 @@ import base64
 import logging
 from pathlib import Path
 
-from . import catalogue, db, fetcher, gaps
+from . import catalogue, db, fetcher, gaps, safefetch
 from .config import get_settings
 from .imaging import to_jpeg
 from .llm import LLMError, call_stage
 from .models import BuyResult, ReviewResult
-from .prompts import blocks
+from .prompts import blocks, untrusted
 
 log = logging.getLogger(__name__)
 
 NEED_IMAGES = ("Couldn't read that page{why}. Send me screenshots of the colours you're considering "
                "(one per colour) and I'll judge those.")
+BLOCKED = "I won't fetch that link ({why}). Send me screenshots of the colours instead."
+
+
+def _label(text: str | None, cap: int = 60) -> str:
+    """Shop-supplied short strings (colour names): one line, capped."""
+    return " ".join(str(text or "").split())[:cap] or "as shown"
 
 
 def check_pairs(first: BuyResult, by_id: dict[str, dict]) -> dict:
@@ -40,9 +46,11 @@ def check_pairs(first: BuyResult, by_id: dict[str, dict]) -> dict:
     return {"valid_pairs": len(kept), "dropped": dropped, "notes": notes}
 
 
-async def _gather_images(fp: fetcher.FetchedProduct | None, image_urls: list[str], images_b64: list[str]):
-    """Return (colourways for the prompt, jpeg bytes in the same order)."""
-    cap = get_settings().max_candidate_images
+async def _gather_images(fp: fetcher.FetchedProduct | None, image_urls: list[str], images_b64: list[str],
+                         notes: list[str]):
+    """Return (colourways for the prompt, jpeg bytes in the same order). Every URL goes through the guard."""
+    s = get_settings()
+    cap = min(s.max_candidate_images, s.max_images_per_call)
     colourways: list[dict] = []
     images: list[bytes] = []
 
@@ -54,21 +62,23 @@ async def _gather_images(fp: fetcher.FetchedProduct | None, image_urls: list[str
 
     for n, b64 in enumerate(images_b64, 1):  # your own photos/screenshots first: they're what you're looking at
         await add(base64.b64decode(b64.split(",")[-1]), {"colour_name": f"as shown in your photo {n}", "in_stock": None})
-    for n, u in enumerate(image_urls, 1):
+    for n, u in enumerate(image_urls, 1):  # Discord CDN URLs too: same guard as everything else
         try:
-            await add(await fetcher.download(u), {"colour_name": f"as shown in your photo {len(images_b64) + n}",
-                                                  "in_stock": None})
-        except Exception as e:  # noqa: BLE001
-            log.warning("couldn't download %s: %s", u, e)
+            await add(await safefetch.fetch_image(u), {"colour_name": f"as shown in your photo {len(images_b64) + n}",
+                                                       "in_stock": None})
+        except (safefetch.FetchBlocked, safefetch.FetchFailed) as e:
+            notes.append(f"photo {len(images_b64) + n} skipped: {e}")
+        except Exception as e:  # noqa: BLE001 - not an image, etc.
+            notes.append(f"photo {len(images_b64) + n} skipped: {e}")
     if fp:
         for cw in fp.colourways:
-            entry = {"colour_name": cw.colour_name, "in_stock": cw.in_stock}
+            entry = {"colour_name": _label(cw.colour_name), "in_stock": cw.in_stock}
             if cw.image_url and len(images) < cap:
                 try:
-                    await add(await fetcher.download(cw.image_url), entry)
+                    await add(await safefetch.fetch_image(cw.image_url), entry)
                     continue
-                except Exception as e:  # noqa: BLE001
-                    log.warning("colourway image %s failed: %s", cw.image_url, e)
+                except Exception as e:  # noqa: BLE001 - blocked, failed or not an image
+                    log.warning("colourway image %s skipped: %s", cw.image_url, e)
             colourways.append({**entry, "image_index": None})
     return colourways, images
 
@@ -79,10 +89,13 @@ async def check(url: str | None = None, image_urls: list[str] | None = None,
     if not (url or image_urls or images_b64):
         raise catalogue.BadRequest("send a link, a photo, or both")
     fp = await fetcher.fetch_product(url) if url else None
-    colourways, images = await _gather_images(fp, image_urls, images_b64)
+    notes: list[str] = []
+    colourways, images = await _gather_images(fp, image_urls, images_b64, notes)
     if not images:
+        if fp and fp.status == "blocked":
+            return {"status": "blocked", "text": BLOCKED.format(why=fp.error), "notes": notes}
         why = f" ({fp.error})" if fp and fp.error else ""
-        return {"status": "need_images", "text": NEED_IMAGES.format(why=why)}
+        return {"status": "need_images", "text": NEED_IMAGES.format(why=why), "notes": notes}
 
     if fp and any(c["image_index"] is None for c in colourways):
         fetch_status = "partial"
@@ -90,9 +103,9 @@ async def check(url: str | None = None, image_urls: list[str] | None = None,
         fetch_status = fp.status
     else:
         fetch_status = "complete"
+    product = (fp.product if fp else {}) or {}
     candidate = {
         "source": "link" if url else "photo",
-        "product": (fp.product if fp else {}) or {},
         "colourways": colourways,
         "fetch_status": fetch_status,
         "my_note": note or "",
@@ -105,17 +118,18 @@ async def check(url: str | None = None, image_urls: list[str] | None = None,
     except Exception as e:  # noqa: BLE001 - verdict still works without gaps
         log.warning("gaps unavailable for buy-check: %s", e)
         gap_block = None
-    base = blocks(candidate=candidate, catalogue=catalogue.catalogue_text(items), gaps=gap_block) + \
+    base = blocks(candidate=candidate) + "\n\n" + untrusted("SHOP_CONTENT", product or "(none: judged from photos)") + \
+        "\n\n" + blocks(catalogue=catalogue.catalogue_text(items), gaps=gap_block) + \
         "\n\nIMAGES: attached in colourway order (image_index 0 is the first image)."
 
-    first = await call_stage("buy_or_skip", base, BuyResult, images=images, kind="vision", temperature=0.3)
+    first = await call_stage("buy_or_skip", base, BuyResult, role="vision", images=images, temperature=0.3)
     pairs_check = check_pairs(first, by_id)
 
     review, review_error = None, None
     try:
         review = await call_stage(
             "buy_review", base + "\n\n" + blocks(first_pass=first.model_dump(), pairs_check=pairs_check),
-            ReviewResult, images=images, target="cloud", kind="review", temperature=0.2)
+            ReviewResult, role="review", images=images, temperature=0.2)
     except LLMError as e:
         review_error = str(e)
         log.warning("second opinion unavailable: %s", e)
@@ -123,7 +137,7 @@ async def check(url: str | None = None, image_urls: list[str] | None = None,
     row = await db.pool().fetchrow(
         """INSERT INTO buy_checks (url, note, product, colourways, first_pass, review)
            VALUES ($1,$2,$3,$4,$5,$6) RETURNING id""",
-        url, note, candidate["product"], colourways, first.model_dump(), review.model_dump() if review else None)
+        url, note, product, colourways, first.model_dump(), review.model_dump() if review else None)
     check_id = row["id"]
     d = get_settings().cache_dir / "buy"
     d.mkdir(parents=True, exist_ok=True)
@@ -137,7 +151,8 @@ async def check(url: str | None = None, image_urls: list[str] | None = None,
     out = {
         "status": "ok",
         "id": check_id,
-        "candidate": candidate,
+        "candidate": {**candidate, "product": product},
+        "notes": notes,
         "first_pass": first.model_dump(),
         "pairs_check": pairs_check,
         "review": review.model_dump() if review else None,
@@ -231,12 +246,11 @@ async def decide(check_id: int, decision: str, colour: str | None = None) -> dic
         raise catalogue.BadRequest("no image stored for that check")
     img_path = Path(row["images"][idx])
     product = row["product"] or {}
-    note = (f"Bought: {product.get('name') or 'item'}"
-            + (f" by {product['brand']}" if product.get("brand") else "")
-            + (f", colour {wanted}" if wanted else "")
-            + ". This is a product shot: leave top_length/hem_break unknown unless the description says otherwise."
-            + (f" Description: {product['description'][:600]}" if product.get("description") else ""))
-    result = await catalogue.catalogue_photo(img_path.read_bytes(), note)
+    # OWNER_NOTE is ground truth, so it carries only what you chose; the shop's words go in a fenced block.
+    note = ("I bought this" + (f", in the colour labelled \"{_label(wanted, 40)}\"" if wanted else "")
+            + ". This is the shop's product shot: leave top_length and hem_break unknown.")
+    shop = {k: product[k] for k in ("name", "brand", "material", "description") if product.get(k)}
+    result = await catalogue.catalogue_photo(img_path.read_bytes(), note, shop_content=shop or None)
     if not result.items:
         raise catalogue.BadRequest("couldn't identify the item in the product image")
     best = max(result.items, key=lambda i: i.confidence).model_copy(update={"possible_same_as": None, "box": None})

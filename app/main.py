@@ -1,6 +1,7 @@
 """Wardrobe Engine HTTP API. YETI calls these endpoints as tools."""
 from __future__ import annotations
 
+import hmac
 import logging
 from contextlib import asynccontextmanager
 
@@ -11,7 +12,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import buycheck, catalogue, db, gaps, notify, outfits
+from . import buycheck, catalogue, db, gaps, immich, notify, outfits
 from .config import get_settings
 from .immich import ImmichError
 from .llm import LLMError
@@ -34,9 +35,17 @@ async def scheduled_sync() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     s = get_settings()
+    s.check_required()  # API_TOKEN and LLM_API_KEY must be set; removed settings must be gone
     s.cache_dir.mkdir(parents=True, exist_ok=True)
     (s.cache_dir / "collages").mkdir(exist_ok=True)
     await db.connect(s.database_url)
+    version = await immich.server_version()
+    if version is None:
+        log.warning("Immich not reachable at %s yet", s.immich_url)
+    elif not version.startswith("3."):
+        log.warning("Immich is %s; this client was checked against v3", version)
+    else:
+        log.info("Immich %s", version)
     scheduler = AsyncIOScheduler(timezone=s.tz)
     if s.sync_cron:
         scheduler.add_job(scheduled_sync, CronTrigger.from_crontab(s.sync_cron, timezone=s.tz),
@@ -49,7 +58,9 @@ async def lifespan(app: FastAPI):
 
 async def auth(authorization: str | None = Header(None)) -> None:
     token = get_settings().api_token
-    if token and authorization != f"Bearer {token}":
+    if not token:  # fail closed (startup refuses this anyway)
+        raise HTTPException(503, "API_TOKEN is not set")
+    if not hmac.compare_digest(authorization or "", f"Bearer {token}"):
         raise HTTPException(401, "bad or missing token")
 
 

@@ -6,8 +6,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+import json
+
 import httpx
 
+from . import safefetch
 from .config import get_settings
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -85,14 +88,20 @@ def resolve_window(when: str | None, day: str | None, start: str | None, end: st
     return Window(d, s, e)
 
 
+async def _get_json(url: str, params: dict) -> dict:
+    """Open-Meteo through the same guard as every other outside URL."""
+    r = await safefetch.fetch(str(httpx.URL(url, params=params)), headers={"Accept": "application/json"})
+    if r.status >= 400:
+        raise ValueError(f"weather service returned {r.status}")
+    return json.loads(r.content)
+
+
 async def geocode(name: str | None) -> Place:
     st = get_settings()
     if not name or name.strip().lower() == st.default_location.lower():
         return Place(st.default_location, st.default_lat, st.default_lon, st.tz)
-    async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.get(GEOCODE_URL, params={"name": name, "count": 1, "language": "en", "format": "json"})
-        r.raise_for_status()
-        res = (r.json().get("results") or [])
+    res = (await _get_json(GEOCODE_URL, {"name": name, "count": 1, "language": "en", "format": "json"})
+           ).get("results") or []
     if not res:
         raise ValueError(f"couldn't find a place called {name!r}")
     p = res[0]
@@ -113,10 +122,7 @@ async def forecast(place: Place, window: Window) -> dict:
         "hourly": "temperature_2m,apparent_temperature,precipitation_probability,precipitation,wind_speed_10m",
         "start_date": window.day.isoformat(), "end_date": window.day.isoformat(),
     }
-    async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.get(FORECAST_URL, params=params)
-        r.raise_for_status()
-        h = r.json()["hourly"]
+    h = (await _get_json(FORECAST_URL, params))["hourly"]
     rows = []
     for i, ts in enumerate(h["time"]):
         t = datetime.fromisoformat(ts).time()

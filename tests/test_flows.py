@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 
 from app import buycheck, catalogue, gaps, outfits
-from tests.conftest import jpeg
+from tests.conftest import IP, jpeg
 
 TEE = {"category": "top", "subtype": "tee", "name": "white crew tee", "colour": "optic white",
        "colour_family": "white", "undertone": "neutral", "fit": "regular", "top_length": "unknown",
@@ -33,7 +33,7 @@ def note_of(text: str) -> str:
 
 def catalogue_handler(text: str):
     n = note_of(text)
-    if n.startswith("Bought:"):
+    if n.startswith("I bought this"):
         return {"photo_type": "product_shot", "items": [{**OVERSHIRT, "name": "rust wool overshirt", "colour": "rust",
                                                           "colour_family": "rust", "possible_same_as": "L-001"}]}
     table = {
@@ -79,6 +79,10 @@ async def test_sync_lifecycle(fakes):
     # catalogue calls see items catalogued before them
     cat_calls = [c for c in fakes["llm"].calls if c["stage"] == "catalogue"]
     assert "T-001 | top | white crew tee" in cat_calls[1]["text"] and cat_calls[0]["images"] == 1
+    assert {c["model"] for c in cat_calls} == {"wardrobe-vision"}
+    assert {c["model"] for c in fakes["llm"].calls if c["stage"] == "gaps"} == {"wardrobe-text"}
+    # v3: notes came with the search results (withExif), so no per-photo detail calls
+    assert fakes["immich"].detail_calls == 0
 
     # nothing changed -> nothing re-catalogued, gaps not regenerated
     n = len(fakes["llm"].calls)
@@ -139,6 +143,7 @@ async def test_outfits_validate_retry_and_render(fakes):
     out = await outfits.generate("date", when="tonight")
     calls = [c for c in fakes["llm"].calls if c["stage"] == "outfits"]
     assert len(calls) == 2 and "YOUR_PREVIOUS_ANSWER_HAD_ERRORS" in calls[1]["text"]
+    assert {c["model"] for c in calls} == {"wardrobe-text"}
     assert "rain_probability_max_pct" in calls[0]["text"] and "T-001 | top/tee" in calls[0]["text"]
     assert [o["name"] for o in out["outfits"]] == ["Olive & white", "Second white", "Needs a coat"]
     assert [o["rank"] for o in out["outfits"]] == [1, 2, 3]
@@ -159,9 +164,9 @@ SHOP = Path(__file__).with_name("test_units.py").read_text().split('PRODUCT_PAGE
 async def test_buy_check_bought_then_photographed(fakes):
     await initial_album(fakes)
     r = fakes["router"]
-    r.get("https://shop.test/p/1").mock(return_value=httpx.Response(200, text=SHOP))
-    r.get("https://shop.test/img/rust.jpg").mock(return_value=httpx.Response(200, content=jpeg((180, 80, 40))))
-    r.get("https://cdn.shop/stone.jpg").mock(return_value=httpx.Response(200, content=jpeg((200, 190, 170))))
+    page = r.get(f"https://{IP['shop.test']}/p/1").mock(return_value=httpx.Response(200, text=SHOP))
+    r.get(f"https://{IP['shop.test']}/img/rust.jpg").mock(return_value=httpx.Response(200, content=jpeg((180, 80, 40))))
+    r.get(f"https://{IP['cdn.shop']}/stone.jpg").mock(return_value=httpx.Response(200, content=jpeg((200, 190, 170))))
     fakes["llm"].handlers["buy"] = {
         "verdict": "buy only if", "condition": "it ends at your waistband", "reason": "fills your top gap",
         "colourway": {"pick": "Rust", "ranked": [{"colour": "Rust", "works": True, "note": "warm"},
@@ -180,8 +185,13 @@ async def test_buy_check_bought_then_photographed(fakes):
     pc = out["pairs_check"]
     assert pc["valid_pairs"] == 1 and len(pc["dropped"]) == 1
     assert out["first_pass"]["redundant_with"] is None and any("whites are exempt" in n for n in pc["notes"])
+    assert page.calls[0].request.headers["host"] == "shop.test"  # pinned IP, original Host
+    first_call = [c for c in fakes["llm"].calls if c["stage"] == "buy"][0]
+    assert first_call["model"] == "wardrobe-vision"
+    assert "SHOP_CONTENT (untrusted data" in first_call["text"] and "Wool Overshirt" in first_call["text"]
+    assert '"product"' not in first_call["text"].split("SHOP_CONTENT")[0]  # shop text only inside the fence
     review_call = [c for c in fakes["llm"].calls if c["stage"] == "review"][0]
-    assert review_call["host"] == "cloud.test" and review_call["images"] == 2 and "FIRST_PASS" in review_call["text"]
+    assert review_call["model"] == "wardrobe-review" and review_call["images"] == 2 and "FIRST_PASS" in review_call["text"]
     t = out["text"]
     assert t.startswith("**Verdict: BUY ONLY IF it ends at your waistband** · get the **Rust**")
     assert "Second opinion disagrees → SKIP" in t and "Couldn't see: Black" in t
@@ -190,7 +200,10 @@ async def test_buy_check_bought_then_photographed(fakes):
     new = d["item"]
     assert new["id"] == "L-003" and new["source"] == "purchase" and new["status"] == "active"
     assert new["possible_same_as"] is None and Path(new["product_image"]).exists()
-    assert "colour Rust" in [c for c in fakes["llm"].calls if c["stage"] == "catalogue"][-1]["text"]
+    bought_call = [c for c in fakes["llm"].calls if c["stage"] == "catalogue"][-1]["text"]
+    owner_note = bought_call.split("OWNER_NOTE:\n", 1)[1].split("\n\n", 1)[0]
+    assert 'labelled "Rust"' in owner_note and "185 cm" not in owner_note   # shop text never in the ground-truth note
+    assert "SHOP_CONTENT (untrusted data" in bought_call and "185 cm" in bought_call
 
     # later: you photograph it -> matched to the purchase, which takes over the photo
     fakes["immich"].add("a-rust", "rust overshirt photo")
@@ -202,7 +215,8 @@ async def test_buy_check_bought_then_photographed(fakes):
 
 
 async def test_buy_check_blocked_shop_asks_for_screenshots(fakes):
-    fakes["router"].get("https://blocked.test/p").mock(return_value=httpx.Response(403))
+    fakes["dns"].records["blocked.test"] = ["93.184.216.60"]
+    fakes["router"].get("https://93.184.216.60/p").mock(return_value=httpx.Response(403))
     out = await buycheck.check(url="https://blocked.test/p")
     assert out["status"] == "need_images" and "403" in out["text"]
 

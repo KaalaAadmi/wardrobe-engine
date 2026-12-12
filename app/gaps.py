@@ -48,7 +48,7 @@ async def current(force: bool = False) -> dict:
     user = blocks(catalogue=catalogue.catalogue_text(items), date=today.isoformat(),
                   season=season(today, get_settings().default_lat),
                   wear_stats=await _wear_stats(ids), recent_verdicts=await _recent_verdicts())
-    result = await call_stage("gaps", user, GapsResult, temperature=0.4)
+    result = await call_stage("gaps", user, GapsResult, role="text", temperature=0.4)
     known = set(ids)
     for g in result.gaps:
         g.pairs_with = [p for p in g.pairs_with if p in known]

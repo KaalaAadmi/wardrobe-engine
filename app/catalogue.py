@@ -11,10 +11,9 @@ import asyncpg
 
 from . import db, immich
 from .config import get_settings
-from .imaging import to_jpeg
 from .llm import call_stage
 from .models import ATTR_FIELDS, CatalogueItem, CatalogueResult
-from .prompts import blocks
+from .prompts import blocks, untrusted
 
 log = logging.getLogger(__name__)
 
@@ -151,11 +150,14 @@ def _note_hash(note: str) -> str:
     return hashlib.sha256(note.encode()).hexdigest()[:16] if note else ""
 
 
-async def catalogue_photo(image: bytes, owner_note: str) -> CatalogueResult:
+async def catalogue_photo(image: bytes, owner_note: str, shop_content: dict | None = None) -> CatalogueResult:
     """Run the catalogue stage on one photo and return normalised items."""
-    user = blocks(owner_note=owner_note or "(none)") + "\n\n" + await existing_items_text()
-    result = await call_stage("catalogue", user, CatalogueResult, images=[to_jpeg(image)],
-                              kind="vision", temperature=0.2)
+    user = blocks(owner_note=owner_note or "(none)") + "\n\n"
+    if shop_content:
+        user += untrusted("SHOP_CONTENT", shop_content) + "\n\n"
+    user += await existing_items_text()
+    result = await call_stage("catalogue", user, CatalogueResult, role="vision", images=[image],
+                              temperature=0.2)
     live_ids = {r["id"] for r in await db.pool().fetch(
         "SELECT id FROM items WHERE status = ANY($1::text[])", list(LIVE))}
     items = []
@@ -226,7 +228,7 @@ async def sync(regenerate_gaps: bool = True) -> dict[str, Any]:
         sem = asyncio.Semaphore(8)
 
         async def note_for(a: immich.AlbumAsset) -> str:
-            if a.description:
+            if a.has_exif:  # v3 search results carry exifInfo, so no extra call per photo
                 return a.description
             async with sem:
                 try:

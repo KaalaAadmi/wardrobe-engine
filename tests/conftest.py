@@ -1,10 +1,15 @@
-"""Test fixtures: real Postgres, fake Immich, fake models, fake weather (all via respx)."""
+"""Test fixtures: real Postgres; fake LiteLLM, Immich v3, DNS and outside sites (respx).
+
+Outside URLs go through the real fetch guard: FakeDNS answers lookups, and respx serves the
+pinned IP the guard connects to.
+"""
 from __future__ import annotations
 
 import io
 import json
 import os
 import re
+import socket
 
 import httpx
 import pytest
@@ -12,6 +17,18 @@ import respx
 from PIL import Image
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL", "postgresql://postgres@localhost:54329/wardrobe_test")
+LLM = "http://litellm.test/v1/chat/completions"
+IMMICH = "http://immich.test/api"
+ALBUM = "0b0b0b0b-0000-4000-8000-000000000001"
+
+# Public test addresses (TEST-NET ranges aren't global, so use real public space)
+IP = {
+    "shop.test": "93.184.216.34",
+    "cdn.shop": "93.184.216.35",
+    "api.open-meteo.com": "93.184.216.40",
+    "geocoding-api.open-meteo.com": "93.184.216.41",
+    "discord.test": "93.184.216.50",
+}
 
 
 def jpeg(colour=(200, 200, 200), size=(400, 600)) -> bytes:
@@ -22,15 +39,17 @@ def jpeg(colour=(200, 200, 200), size=(400, 600)) -> bytes:
 
 @pytest.fixture(autouse=True)
 def env(tmp_path, monkeypatch):
+    for k in list(os.environ):
+        if k.startswith(("LOCAL_", "CLOUD_")) or k in ("FALLBACK_TO_CLOUD",):
+            monkeypatch.delenv(k)
     monkeypatch.setenv("DATABASE_URL", TEST_DB)
     monkeypatch.setenv("IMMICH_URL", "http://immich.test")
     monkeypatch.setenv("IMMICH_API_KEY", "k")
-    monkeypatch.setenv("WARDROBE_ALBUM_ID", "album-1")
-    monkeypatch.setenv("LOCAL_BASE_URL", "http://llm.test/v1")
-    monkeypatch.setenv("CLOUD_BASE_URL", "http://cloud.test/v1")
-    monkeypatch.setenv("CLOUD_API_KEY", "c")
-    monkeypatch.setenv("CLOUD_REVIEW_MODEL", "reviewer")
-    monkeypatch.setenv("CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("WARDROBE_ALBUM_ID", ALBUM)
+    monkeypatch.setenv("LLM_BASE_URL", "http://litellm.test/v1")
+    monkeypatch.setenv("LLM_API_KEY", "sk-wardrobe")
+    monkeypatch.setenv("API_TOKEN", "test-token")
+    monkeypatch.setenv("CACHE_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("PUBLIC_BASE_URL", "http://wardrobe.test")
     monkeypatch.setenv("SYNC_CRON", "")
     from app.config import get_settings
@@ -48,36 +67,93 @@ async def pool(env):
     await db.close()
 
 
-class FakeImmich:
-    """album: asset_id -> {checksum, note, colour}"""
-
+class FakeDNS:
     def __init__(self):
-        self.assets: dict[str, dict] = {}
+        self.records: dict[str, list[str] | object] = dict((k, [v]) for k, v in IP.items())
+        self.lookups: list[str] = []
 
-    def add(self, aid, note, checksum="c1", colour=(200, 200, 200)):
-        self.assets[aid] = {"checksum": checksum, "note": note, "colour": colour}
+    async def __call__(self, host: str, port: int) -> list[str]:
+        self.lookups.append(host)
+        rec = self.records.get(host)
+        if rec is None:
+            raise socket.gaierror(f"no such host {host}")
+        return rec(host) if callable(rec) else list(rec)
+
+
+@pytest.fixture
+def dns(monkeypatch):
+    from app import safefetch
+    d = FakeDNS()
+    monkeypatch.setattr(safefetch, "resolver", d)
+    return d
+
+
+class FakeImmich:
+    """Immich v3: the album endpoint has no assets; search/metadata pages with a cursor.
+    legacy=True behaves like a server before v3.2 (rejects "filter", pages with "page")."""
+
+    def __init__(self, page_size: int = 3):
+        self.assets: dict[str, dict] = {}
+        self.page_size = page_size
+        self.legacy = False
+        self.search_bodies: list[dict] = []
+        self.detail_calls = 0
+        self.thumb_params: list[dict] = []
+
+    def add(self, aid, note, checksum="c1", colour=(200, 200, 200), thumbhash="th1", **extra):
+        self.assets[aid] = {"checksum": checksum, "note": note, "colour": colour, "thumbhash": thumbhash, **extra}
+
+    def _dto(self, aid):
+        v = self.assets[aid]
+        return {"id": aid, "checksum": v["checksum"], "thumbhash": v["thumbhash"], "type": v.get("type", "IMAGE"),
+                "isTrashed": v.get("isTrashed", False), "isOffline": False,
+                "exifInfo": {"description": v["note"] or None}}
 
     def album(self, request):
-        return httpx.Response(200, json={
-            "id": "album-1", "assetCount": len(self.assets),
-            "assets": [{"id": a, "checksum": v["checksum"], "type": "IMAGE"} for a, v in self.assets.items()]})
+        return httpx.Response(200, json={"id": ALBUM, "albumName": "Wardrobe", "assetCount": len(self.assets)})
+
+    def search(self, request):
+        body = json.loads(request.content)
+        self.search_bodies.append(body)
+        ids = list(self.assets)
+        if self.legacy:
+            if "filter" in body:
+                return httpx.Response(400, json={"message": ["property filter should not exist"]})
+            assert body["albumIds"] == [ALBUM]
+            page = body.get("page", 1)
+            chunk = ids[(page - 1) * self.page_size: page * self.page_size]
+            more = page * self.page_size < len(ids)
+            return httpx.Response(200, json={"albums": {}, "assets": {
+                "items": [self._dto(a) for a in chunk], "nextPage": str(page + 1) if more else None}})
+        assert body["filter"]["albumIds"] == {"any": [ALBUM]} and body["withExif"] is True
+        start = int(body.get("cursor") or 0)
+        chunk = ids[start:start + self.page_size]
+        nxt = start + self.page_size
+        return httpx.Response(200, json={"albums": {}, "assets": {
+            "items": [self._dto(a) for a in chunk], "count": len(chunk), "total": len(ids), "facets": [],
+            "nextPage": None, "nextCursor": str(nxt) if nxt < len(ids) else None}})
 
     def asset(self, request, aid):
+        self.detail_calls += 1
         return httpx.Response(200, json={"id": aid, "exifInfo": {"description": self.assets[aid]["note"]}})
 
     def thumb(self, request, aid):
+        self.thumb_params.append(dict(request.url.params))
         return httpx.Response(200, content=jpeg(self.assets[aid]["colour"]), headers={"content-type": "image/jpeg"})
 
 
 class FakeLLM:
-    """Routes by stage heading in the system prompt; handlers return dicts (or str for raw replies)."""
+    """LiteLLM. Routes by the stage heading in the system prompt; handlers return dicts (or str)."""
 
     def __init__(self):
         self.handlers: dict[str, object] = {}
         self.calls: list[dict] = []
+        self.payloads: list[dict] = []
 
     def __call__(self, request):
+        assert request.headers["authorization"] == "Bearer sk-wardrobe"
         body = json.loads(request.content)
+        self.payloads.append(body)
         system = body["messages"][0]["content"]
         m = re.search(r"# Stage: (.+)", system)
         stage = {"catalogue one photo": "catalogue", "gap analysis": "gaps", "outfit generator": "outfits",
@@ -86,10 +162,12 @@ class FakeLLM:
         text = user if isinstance(user, str) else user[0]["text"]
         if len(body["messages"]) > 2:
             text += "\n" + str(body["messages"][-1]["content"])
-        self.calls.append({"stage": stage, "model": body["model"], "text": text, "host": request.url.host,
+        self.calls.append({"stage": stage, "model": body["model"], "text": text,
                            "images": 0 if isinstance(user, str) else len(user) - 1})
         h = self.handlers[stage]
         out = h(text) if callable(h) else h
+        if isinstance(out, httpx.Response):
+            return out
         content = out if isinstance(out, str) else json.dumps(out)
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
@@ -102,14 +180,14 @@ def hourly_weather():
 
 
 @pytest.fixture
-def fakes(pool):
+def fakes(pool, dns):
     imm, llm = FakeImmich(), FakeLLM()
     with respx.mock(assert_all_called=False) as router:
-        router.get("http://immich.test/api/albums/album-1").mock(side_effect=imm.album)
-        router.get(url__regex=r"http://immich.test/api/assets/(?P<aid>[^/]+)/thumbnail").mock(side_effect=imm.thumb)
-        router.get(url__regex=r"http://immich.test/api/assets/(?P<aid>[^/]+)$").mock(side_effect=imm.asset)
-        router.post("http://llm.test/v1/chat/completions").mock(side_effect=llm)
-        router.post("http://cloud.test/v1/chat/completions").mock(side_effect=llm)
-        router.get(url__startswith="https://api.open-meteo.com/").mock(
+        router.get(f"{IMMICH}/albums/{ALBUM}").mock(side_effect=imm.album)
+        router.post(f"{IMMICH}/search/metadata").mock(side_effect=imm.search)
+        router.get(url__regex=rf"{IMMICH}/assets/(?P<aid>[^/]+)/thumbnail").mock(side_effect=imm.thumb)
+        router.get(url__regex=rf"{IMMICH}/assets/(?P<aid>[^/?]+)$").mock(side_effect=imm.asset)
+        router.post(LLM).mock(side_effect=llm)
+        router.get(url__startswith=f"https://{IP['api.open-meteo.com']}/v1/forecast").mock(
             return_value=httpx.Response(200, json=hourly_weather()))
-        yield {"immich": imm, "llm": llm, "router": router}
+        yield {"immich": imm, "llm": llm, "router": router, "dns": dns}

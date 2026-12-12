@@ -81,13 +81,13 @@ async def generate(occasion: str, location: str | None = None, when: str | None 
     user = blocks(request=request, weather=wx, season=season(window.day, place.lat),
                   catalogue=catalogue.catalogue_text(items), recently_worn=", ".join(await _recently_worn()) or None)
 
-    result = await call_stage("outfits", user, OutfitsResult, temperature=0.6)
+    result = await call_stage("outfits", user, OutfitsResult, role="text", temperature=0.6)
     good, problems = _check(result, by_id)
     if problems and len(good) < 3:
         log.info("outfits: %d invalid, asking for a fix: %s", len(problems), problems)
         fix = user + "\n\nYOUR_PREVIOUS_ANSWER_HAD_ERRORS:\n" + "\n".join(problems) + \
             "\nUse only IDs from CATALOGUE, in the right slots. Return the full list again."
-        result = await call_stage("outfits", fix, OutfitsResult, temperature=0.4)
+        result = await call_stage("outfits", fix, OutfitsResult, role="text", temperature=0.4)
         good, problems = _check(result, by_id)
     good.sort(key=lambda o: o.rank)
     good = good[:5]
@@ -117,7 +117,8 @@ def _label(i: dict) -> str:
 
 async def item_image(i: dict) -> Image.Image | None:
     if i.get("asset_id"):
-        data = await immich.preview(i["asset_id"])
+        checksum = await db.pool().fetchval("SELECT checksum FROM album_assets WHERE asset_id=$1", i["asset_id"])
+        data = await immich.preview(i["asset_id"], checksum or "")
         return crop_box(open_image(data), i.get("box"))
     if i.get("product_image") and Path(i["product_image"]).exists():
         return open_image(Path(i["product_image"]).read_bytes())

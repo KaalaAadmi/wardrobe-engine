@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import logging
 
-import httpx
-
+from . import safefetch
 from .config import get_settings
 
 log = logging.getLogger(__name__)
@@ -67,9 +66,14 @@ async def post(text: str) -> None:
             cur = ""
         cur += line
     chunks.append(cur)
-    async with httpx.AsyncClient(timeout=20) as c:
-        for chunk in chunks:
-            if chunk.strip():
-                r = await c.post(url, json={"content": chunk})
-                if r.status_code >= 400:
-                    log.warning("webhook returned %s: %s", r.status_code, r.text[:200])
+    for chunk in chunks:
+        if not chunk.strip():
+            continue
+        try:
+            r = await safefetch.fetch(url, method="POST", json_body={"content": chunk},
+                                      headers={"Accept": "application/json"})
+        except (safefetch.FetchBlocked, safefetch.FetchFailed) as e:
+            log.warning("webhook not sent: %s", e)
+            return
+        if r.status >= 400:
+            log.warning("webhook returned %s: %s", r.status, r.text[:200])

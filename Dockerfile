@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY prompts ./prompts
 
-RUN useradd -u 1000 -m wardrobe && mkdir -p /app/cache && chown -R wardrobe /app/cache
+RUN useradd -u 1000 -m wardrobe && mkdir -p /app/data && chown -R wardrobe /app/data
 USER wardrobe
 
 EXPOSE 8000
