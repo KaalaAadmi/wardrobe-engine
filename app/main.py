@@ -1,0 +1,188 @@
+"""Wardrobe Engine HTTP API. YETI calls these endpoints as tools."""
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import buycheck, catalogue, db, gaps, notify, outfits
+from .config import get_settings
+from .immich import ImmichError
+from .llm import LLMError
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("wardrobe")
+
+
+async def scheduled_sync() -> None:
+    try:
+        summary = await catalogue.sync()
+    except Exception as e:  # noqa: BLE001
+        log.exception("scheduled sync failed")
+        await notify.post(f"**Wardrobe sync failed:** {str(e)[:300]}")
+        return
+    if summary.get("changed") or summary.get("errors") or summary.get("pending"):
+        await notify.post(notify.render_sync(summary))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    s = get_settings()
+    s.cache_dir.mkdir(parents=True, exist_ok=True)
+    (s.cache_dir / "collages").mkdir(exist_ok=True)
+    await db.connect(s.database_url)
+    scheduler = AsyncIOScheduler(timezone=s.tz)
+    if s.sync_cron:
+        scheduler.add_job(scheduled_sync, CronTrigger.from_crontab(s.sync_cron, timezone=s.tz),
+                          id="sync", max_instances=1, coalesce=True)
+    scheduler.start()
+    yield
+    scheduler.shutdown(wait=False)
+    await db.close()
+
+
+async def auth(authorization: str | None = Header(None)) -> None:
+    token = get_settings().api_token
+    if token and authorization != f"Bearer {token}":
+        raise HTTPException(401, "bad or missing token")
+
+
+app = FastAPI(title="Wardrobe Engine", lifespan=lifespan)
+_settings = get_settings()
+_settings.cache_dir.joinpath("collages").mkdir(parents=True, exist_ok=True)
+app.mount("/files/collages", StaticFiles(directory=_settings.cache_dir / "collages"), name="collages")
+
+
+@app.exception_handler(catalogue.NotFound)
+async def _nf(_: Request, e: Exception):
+    return JSONResponse({"error": str(e)}, status_code=404)
+
+
+@app.exception_handler(catalogue.BadRequest)
+async def _br(_: Request, e: Exception):
+    return JSONResponse({"error": str(e)}, status_code=400)
+
+
+@app.exception_handler(LLMError)
+async def _llm(_: Request, e: Exception):
+    return JSONResponse({"error": f"model call failed: {e}"}, status_code=502)
+
+
+@app.exception_handler(ImmichError)
+async def _im(_: Request, e: Exception):
+    return JSONResponse({"error": f"immich: {e}"}, status_code=502)
+
+
+@app.get("/health")
+async def health():
+    await db.pool().fetchval("SELECT 1")
+    return {"ok": True}
+
+
+# ---------- catalogue ----------
+
+@app.post("/sync", dependencies=[Depends(auth)])
+async def sync_now():
+    s = await catalogue.sync()
+    return {**s, "text": notify.render_sync(s)}
+
+
+@app.get("/catalogue", dependencies=[Depends(auth)])
+async def get_catalogue(format: str = "json", status: str = "active,out,pending"):
+    items = await catalogue.list_items(tuple(x.strip() for x in status.split(",") if x.strip()))
+    if format == "md":
+        return PlainTextResponse(catalogue.catalogue_markdown(items))
+    return {"count": len(items), "items": items}
+
+
+@app.get("/items/{item_id}", dependencies=[Depends(auth)])
+async def get_item(item_id: str):
+    return await catalogue.get_item(item_id)
+
+
+class ItemPatch(BaseModel):
+    overrides: dict | None = None
+    status: str | None = None  # active | back | out | retired
+
+
+@app.patch("/items/{item_id}", dependencies=[Depends(auth)])
+async def patch_item(item_id: str, body: ItemPatch):
+    return await catalogue.update_item(item_id, body.overrides, body.status)
+
+
+class Resolve(BaseModel):
+    action: str  # accept | same | discard
+    target: str | None = None
+
+
+@app.post("/items/{item_id}/resolve", dependencies=[Depends(auth)])
+async def resolve_item(item_id: str, body: Resolve):
+    return await catalogue.resolve(item_id, body.action, body.target)
+
+
+@app.get("/gaps", dependencies=[Depends(auth)])
+async def get_gaps(force: bool = False):
+    report = await gaps.current(force=force)
+    return {**report, "text": notify.render_gaps(report)}
+
+
+# ---------- outfits ----------
+
+class OutfitRequest(BaseModel):
+    occasion: str
+    location: str | None = None
+    when: str | None = None    # today | tonight | tomorrow | tomorrow night | this morning ...
+    date: str | None = None    # YYYY-MM-DD, overrides the day in `when`
+    start: str | None = None   # HH:MM
+    end: str | None = None     # HH:MM
+    collages: int = 2
+
+
+@app.post("/outfits", dependencies=[Depends(auth)])
+async def make_outfits(body: OutfitRequest):
+    try:
+        return await outfits.generate(body.occasion, body.location, body.when, body.date, body.start,
+                                      body.end, collages=max(0, min(body.collages, 5)))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+class Wear(BaseModel):
+    item_ids: list[str]
+    occasion: str | None = None
+    date: str | None = None
+
+
+@app.post("/wears", dependencies=[Depends(auth)])
+async def wear(body: Wear):
+    return await outfits.log_wear(body.item_ids, body.occasion, body.date)
+
+
+# ---------- buy or skip ----------
+
+class BuyRequest(BaseModel):
+    url: str | None = None
+    image_urls: list[str] = []   # e.g. Discord attachment URLs
+    images_b64: list[str] = []   # raw base64 or data URLs
+    note: str | None = None
+
+
+@app.post("/buy-check", dependencies=[Depends(auth)])
+async def buy_check(body: BuyRequest):
+    return await buycheck.check(body.url, body.image_urls, body.images_b64, body.note)
+
+
+class Decision(BaseModel):
+    decision: str  # bought | skipped
+    colour: str | None = None
+
+
+@app.post("/buy-check/{check_id}/decision", dependencies=[Depends(auth)])
+async def buy_decision(check_id: int, body: Decision):
+    return await buycheck.decide(check_id, body.decision, body.colour)
