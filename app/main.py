@@ -123,13 +123,15 @@ class ItemPatch(BaseModel):
 
 
 @app.patch("/items/{item_id}", dependencies=[Depends(auth)])
-async def patch_item(item_id: str, body: ItemPatch):
+async def patch_item(item_id: str, body: ItemPatch, background: BackgroundTasks):
     if body.cutout not in (None, "use_crop", "redo"):
         raise catalogue.BadRequest("cutout must be use_crop or redo")
     item = await catalogue.update_item(item_id, body.overrides, body.status)
     if body.cutout:
         await cutout.force(item, body.cutout)
         item = await catalogue.get_item(item_id)
+        if body.cutout == "redo":
+            background.add_task(catalogue.make_cutouts)
     return item
 
 
@@ -253,6 +255,6 @@ class Decision(BaseModel):
 @app.post("/buy-check/{check_id}/decision", dependencies=[Depends(auth)])
 async def buy_decision(check_id: int, body: Decision, background: BackgroundTasks):
     out = await buycheck.decide(check_id, body.decision, body.colour)
-    if item := out.get("item"):  # the cut-out takes a while: don't keep the reply waiting for it
-        background.add_task(cutout.make, item)
+    if out.get("item"):  # the cut-out takes a while: don't keep the reply waiting for it
+        background.add_task(catalogue.make_cutouts)
     return out

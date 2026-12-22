@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     max_candidate_images: int = 6
 
     cutout_model: str = "birefnet-general"  # a local rembg model; its weights are baked into the image
+    cutout_max_memory_mb: int = 10240       # the cut-out process is stopped above this
 
     collage_background: str = "#F4F0E8"     # any CSS colour
     collage_labels: bool = False             # caption each collage with the outfit's name

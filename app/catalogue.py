@@ -286,9 +286,12 @@ async def make_cutouts() -> None:
 
     Run after a sync has reported, because the model takes a while per item."""
     async with _cutout_lock:
-        for i in await list_items(LIVE):
-            if i["cutout"] == "none":
-                await cutout.make(i)
+        try:
+            for i in await list_items(LIVE):
+                if i["cutout"] == "none":
+                    await cutout.make(i)
+        finally:
+            await cutout.close()
 
 
 # ---------- corrections ----------

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import socket
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -70,6 +71,7 @@ def segmenter(monkeypatch):
         return diff.point(lambda v: 255 if v > 30 else 0)
 
     monkeypatch.setattr(cutout, "segment", fake)
+    monkeypatch.setattr(cutout, "_new_pool", lambda: ThreadPoolExecutor(1))  # in-process, so the fake applies
     return calls
 
 

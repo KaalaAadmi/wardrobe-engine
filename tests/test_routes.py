@@ -191,8 +191,8 @@ async def test_photos_of_a_person_are_never_cut_out(client, fakes, segmenter, ph
     one_photo(fakes, photo_type=photo_type)
     await full_sync()
     assert (await client.get("/items/L-001")).json()["cutout"] == "use_crop"
-    r = await client.patch("/items/L-001", json={"cutout": "redo"})
-    assert r.json()["cutout"] == "use_crop" and not segmenter
+    await client.patch("/items/L-001", json={"cutout": "redo"})
+    assert (await client.get("/items/L-001")).json()["cutout"] == "use_crop" and not segmenter
     assert picture(await client.get("/items/L-001/photo")).format == "JPEG"
 
 
@@ -204,7 +204,9 @@ async def test_patch_forces_the_crop_until_redo(client, fakes, segmenter):
     imm.assets["a-coat"].update(checksum="c2")  # an edit doesn't undo your choice
     await full_sync()
     assert picture(await client.get("/items/L-001/photo")).format == "JPEG" and len(segmenter) == 1
-    assert (await client.patch("/items/L-001", json={"cutout": "redo"})).json()["cutout"] == "ok"
+    r = await client.patch("/items/L-001", json={"cutout": "redo"})
+    assert r.json()["cutout"] == "none"  # made after the reply
+    assert (await client.get("/items/L-001")).json()["cutout"] == "ok"
     assert picture(await client.get("/items/L-001/photo")).format == "PNG" and len(segmenter) == 2
 
     r = await client.patch("/items/L-001", json={"cutout": "nope", "status": "out"})
@@ -262,6 +264,8 @@ async def test_scheduled_sync_cuts_out_even_with_nothing_to_report(client, fakes
 @pytest.mark.parametrize("seen_as", ["on_body", "product_shot"])
 async def test_a_shop_photo_with_a_model_in_it_is_not_cut_out(client, fakes, segmenter, seen_as):
     await initial_album(fakes)
+    await catalogue.make_cutouts()  # so the only one left to make is the bought item's
+    segmenter.clear()
     shop(fakes)
     check_id = (await buy(client))["id"]
     fakes["llm"].handlers["catalogue"] = {"photo_type": seen_as, "items": [COAT]}
