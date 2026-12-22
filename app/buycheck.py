@@ -265,7 +265,8 @@ async def decide(check_id: int, decision: str, colour: str | None = None) -> dic
     product = row["product"] or {}
     # OWNER_NOTE is ground truth, so it carries only what you chose; the shop's words go in a fenced block.
     note = ("I bought this" + (f", in the colour labelled \"{_label(wanted, 40)}\"" if wanted else "")
-            + ". This is the shop's product shot: leave top_length and hem_break unknown.")
+            + ". This is the shop's product shot: leave top_length and hem_break unknown."
+            " If a person is wearing it, photo_type is on_body.")
     shop = {k: product[k] for k in ("name", "brand", "material", "description") if product.get(k)}
     result = await catalogue.catalogue_photo(img_path.read_bytes(), note, shop_content=shop or None)
     if not result.items:

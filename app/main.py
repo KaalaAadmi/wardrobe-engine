@@ -31,6 +31,7 @@ async def scheduled_sync() -> None:
         return
     if summary.get("changed") or summary.get("errors") or summary.get("pending"):
         await notify.post(notify.render_sync(summary))
+    await catalogue.make_cutouts()
 
 
 @asynccontextmanager
@@ -96,8 +97,9 @@ async def health():
 # ---------- catalogue ----------
 
 @app.post("/sync", dependencies=[Depends(auth)])
-async def sync_now():
+async def sync_now(background: BackgroundTasks):
     s = await catalogue.sync()
+    background.add_task(catalogue.make_cutouts)
     return {**s, "text": notify.render_sync(s)}
 
 

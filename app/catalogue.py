@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 PREFIX = {"top": "T", "bottom": "B", "layer": "L", "shoes": "S", "accessory": "A"}
 LIVE = ("active", "pending", "out")  # statuses that still count as owned
 _sync_lock = asyncio.Lock()
+_cutout_lock = asyncio.Lock()
 
 
 class NotFound(LookupError):
@@ -261,11 +262,6 @@ async def sync(regenerate_gaps: bool = True) -> dict[str, Any]:
                 log.exception("cataloguing %s failed", a.id)
                 summary["errors"].append({"asset_id": a.id, "error": str(e)[:300]})
 
-        # Anything without a cut-out yet: new and edited photos, older items, earlier failures.
-        for i in await list_items(LIVE):
-            if i["cutout"] == "none":
-                await cutout.make(i)
-
         summary["pending"] = await list_items(("pending",))
         summary["fit_unknown"] = [
             i["id"] for i in await list_items(("active",))
@@ -283,6 +279,16 @@ async def sync(regenerate_gaps: bool = True) -> dict[str, Any]:
                 log.warning("gap analysis failed after sync: %s", e)
                 summary["gaps_error"] = str(e)[:300]
         return summary
+
+
+async def make_cutouts() -> None:
+    """Cut out whatever has none yet: new and edited photos, older items, earlier failures.
+
+    Run after a sync has reported, because the model takes a while per item."""
+    async with _cutout_lock:
+        for i in await list_items(LIVE):
+            if i["cutout"] == "none":
+                await cutout.make(i)
 
 
 # ---------- corrections ----------
