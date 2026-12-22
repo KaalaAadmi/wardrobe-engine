@@ -113,7 +113,7 @@ def flatlay(pieces: list[tuple[str, Image.Image, bool]], background: str, label:
             sheet.paste(layer, at)  # paste clips at the edges, alpha_composite alone doesn't
             canvas.alpha_composite(sheet)
     if label:
-        draw, font = ImageDraw.Draw(canvas), _font(22)
+        draw, font = ImageDraw.Draw(canvas), _font(28)
         if draw.textlength(label, font=font) > 240:
             while label and draw.textlength(label + "…", font=font) > 240:
                 label = label[:-1]
