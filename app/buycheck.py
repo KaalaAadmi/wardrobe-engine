@@ -6,7 +6,7 @@ import base64
 import logging
 from pathlib import Path
 
-from . import catalogue, cutout, db, fetcher, gaps, safefetch
+from . import catalogue, db, fetcher, gaps, safefetch
 from .config import get_settings
 from .imaging import to_jpeg
 from .llm import call_stage
@@ -275,6 +275,20 @@ async def decide(check_id: int, decision: str, colour: str | None = None) -> dic
         new_id = await catalogue.insert_item(conn, best, asset_id=None, source="purchase", status="active",
                                              product_image=str(img_path), photo_type=result.photo_type)
         await conn.execute("UPDATE buy_checks SET decision='bought', item_id=$2 WHERE id=$1", check_id, new_id)
-    await cutout.make(await catalogue.get_item(new_id))
     return {"decision": "bought", "item": await catalogue.get_item(new_id),
             "text": f"Added as {new_id}. Add a photo of it to the wardrobe album and I'll link it on the next sync."}
+
+
+async def history(limit: int) -> dict:
+    """Past checks, newest first. No images and no full model output."""
+    checks = await db.pool().fetch("SELECT * FROM buy_checks ORDER BY id DESC LIMIT $1", limit)
+    opinions = await db.pool().fetch(
+        "SELECT check_id, requested_at, review FROM second_opinions WHERE check_id = ANY($1::int[]) ORDER BY id",
+        [c["id"] for c in checks])
+    return {"checks": [{
+        "id": c["id"], "created_at": c["created_at"].isoformat(), "url": c["url"], "note": c["note"],
+        "product_name": (c["product"] or {}).get("name"), "first_verdict": (c["first_pass"] or {}).get("verdict"),
+        "second_opinions": [{"requested_at": o["requested_at"].isoformat(), "verdict": o["review"].get("verdict"),
+                             "agree": o["review"].get("agree")} for o in opinions if o["check_id"] == c["id"]],
+        "decision": c["decision"], "item_id": c["item_id"],
+    } for c in checks]}

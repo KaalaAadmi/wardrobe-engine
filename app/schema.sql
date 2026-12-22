@@ -73,3 +73,22 @@ WHERE jsonb_typeof(review) = 'object' AND NOT EXISTS (SELECT 1 FROM second_opini
 ALTER TABLE items ADD COLUMN IF NOT EXISTS cutout text NOT NULL DEFAULT 'none';
 ALTER TABLE items ADD COLUMN IF NOT EXISTS cutout_forced boolean NOT NULL DEFAULT false;
 ALTER TABLE items ADD COLUMN IF NOT EXISTS photo_type text;   -- purchases only; album photos use album_assets
+
+-- Every outfit set shown, so "another set" never repeats one and you can see what you picked.
+CREATE TABLE IF NOT EXISTS outfit_sets (
+    id              serial PRIMARY KEY,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    request         jsonb NOT NULL,      -- occasion, location, when (as asked), date/start/end, window, season
+    weather         jsonb NOT NULL,
+    source          text NOT NULL,       -- chat | today | brief | screen | discord
+    previous_set_id int REFERENCES outfit_sets(id)
+);
+CREATE TABLE IF NOT EXISTS outfit_suggestions (
+    id        serial PRIMARY KEY,
+    set_id    int NOT NULL REFERENCES outfit_sets(id) ON DELETE CASCADE,
+    rank      int NOT NULL,
+    outfit    jsonb NOT NULL,            -- name, slots, styling, needs, why, conditions
+    item_ids  text[] NOT NULL,
+    collage   text,                      -- file name in the collage folder
+    chosen_at timestamptz
+);

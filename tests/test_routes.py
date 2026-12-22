@@ -226,7 +226,8 @@ async def test_purchase_returns_its_product_image_cut_out(client, fakes):
     check_id = (await buy(client))["id"]
     fakes["llm"].handlers["catalogue"] = catalogue_shop_shot
     item = (await client.post(f"/buy-check/{check_id}/decision", json={"decision": "bought"})).json()["item"]
-    assert item["cutout"] == "ok"
+    assert item["cutout"] == "none"  # made after the reply
+    assert (await client.get(f"/items/{item['id']}")).json()["cutout"] == "ok"
     assert picture(await client.get(f"/items/{item['id']}/photo")).mode == "RGBA"
 
 
@@ -305,3 +306,133 @@ def test_collage_background_must_be_a_colour(env, monkeypatch):
     get_settings.cache_clear()
     with pytest.raises(ValueError, match="warmish"):
         get_settings()
+
+
+# ---------- outfit sets ----------
+
+A = outfit(1, "A", "T-001", "B-001", "S-001")
+B = outfit(2, "B", "T-002", "B-001", "S-001")
+C = outfit(3, "C", "T-001", "B-001", "S-001", ["L-001"])
+D = outfit(4, "D", "T-001", "B-001", "S-001", ["L-002"])
+
+
+def stylist(fakes, *answers):
+    """Each model call returns the next list of outfits; the last one repeats."""
+    queue = list(answers)
+    fakes["llm"].handlers["outfits"] = lambda text: {"outfits": queue.pop(0) if len(queue) > 1 else queue[0]}
+
+
+async def ask(client, **body):
+    r = await client.post("/outfits", json={"occasion": "date", "when": "tonight", "collages": 1, **body})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def test_outfit_set_and_suggestions_are_stored(client, fakes):
+    await initial_album(fakes)
+    stylist(fakes, [A, B])
+    out = await ask(client, source="brief")
+    [row] = await db.pool().fetch("SELECT * FROM outfit_sets")
+    assert row["id"] == out["set_id"] and row["source"] == "brief" and row["previous_set_id"] is None
+    assert row["request"]["occasion"] == "date" and row["request"]["when"] == "tonight"
+    assert row["request"]["location"] == "Dublin" and "18:00" in row["request"]["window"]
+    assert row["weather"]["rain_probability_max_pct"] == 70
+    sug = await db.pool().fetch("SELECT * FROM outfit_suggestions ORDER BY rank")
+    assert [s["id"] for s in sug] == [o["suggestion_id"] for o in out["outfits"]]
+    assert sug[0]["item_ids"] == ["T-001", "B-001", "S-001"] and sug[0]["outfit"]["name"] == "A"
+    assert out["collages"][0].endswith(sug[0]["collage"]) and sug[1]["collage"] is None
+    assert sug[0]["chosen_at"] is None
+    assert (await client.post("/outfits", json={"occasion": "x", "source": "carrier pigeon"})).status_code == 422
+
+
+async def test_another_never_repeats_a_combination_across_the_chain(client, fakes, monkeypatch):
+    await initial_album(fakes)
+    stylist(fakes, [A], [A, B], [A, B], [B, C], [B, C], [A, C, D, D])  # the model keeps repeating itself
+    first = await ask(client)
+    weather_calls = len([c for c in fakes["router"].calls if "/v1/forecast" in str(c.request.url)])
+
+    second = (await client.post(f"/outfits/{first['set_id']}/another")).json()
+    third = (await client.post(f"/outfits/{second['set_id']}/another", json={"source": "discord"})).json()
+    again_from_first = (await client.post(f"/outfits/{first['set_id']}/another")).json()
+
+    names = [[o["name"] for o in s["outfits"]] for s in (first, second, third)]
+    assert names == [["A"], ["B"], ["C"]]
+    assert [o["name"] for o in again_from_first["outfits"]] == ["D"]  # a sibling branch counts too, once
+    assert len([c for c in fakes["router"].calls if "/v1/forecast" in str(c.request.url)]) == weather_calls
+    calls = stages(fakes, "outfits")
+    assert "ALREADY_SHOWN_DO_NOT_REPEAT" in calls[1]["text"] and "B-001 + S-001 + T-001" in calls[1]["text"]
+    assert second["request"] == first["request"] and second["weather"] == first["weather"]
+    rows = await db.pool().fetch("SELECT previous_set_id, source FROM outfit_sets ORDER BY id")
+    assert [tuple(r) for r in rows][1:3] == [(first["set_id"], "chat"), (second["set_id"], "discord")]
+
+
+async def test_another_says_so_when_there_is_nothing_new(client, fakes):
+    await initial_album(fakes)
+    stylist(fakes, [A])
+    first = await ask(client)
+    r = await client.post(f"/outfits/{first['set_id']}/another")
+    out = r.json()
+    assert r.status_code == 200 and out["outfits"] == [] and "Nothing new" in out["text"] and out["set_id"]
+    assert await db.pool().fetchval("SELECT previous_set_id FROM outfit_sets WHERE id=$1",
+                                    out["set_id"]) == first["set_id"]
+    assert (await client.post("/outfits/999/another")).status_code == 404
+
+
+async def test_wear_by_suggestion(client, fakes):
+    await initial_album(fakes)
+    stylist(fakes, [A, B])
+    a, b = (await ask(client))["outfits"]
+    w = (await client.post("/wears", json={"suggestion_id": b["suggestion_id"]})).json()
+    assert w["item_ids"] == ["T-002", "B-001", "S-001"]
+    chosen = dict(await db.pool().fetch("SELECT id, chosen_at IS NOT NULL FROM outfit_suggestions"))
+    assert chosen == {a["suggestion_id"]: False, b["suggestion_id"]: True}
+    w = (await client.post("/wears", json={"suggestion_id": a["suggestion_id"], "item_ids": ["t-001"]})).json()
+    assert w["item_ids"] == ["T-001"]  # what you actually wore wins
+    assert (await client.post("/wears", json={"suggestion_id": 999})).status_code == 404
+    assert (await client.post("/wears", json={})).status_code == 400
+    assert await db.pool().fetchval("SELECT count(*) FROM wear_log") == 2
+
+
+async def test_outfit_set_history_order_limits_and_auth(client, fakes):
+    await initial_album(fakes)
+    stylist(fakes, [A], [B])
+    first = await ask(client)
+    second = (await client.post(f"/outfits/{first['set_id']}/another")).json()
+    sets = (await client.get("/outfit-sets")).json()["sets"]
+    assert [s["id"] for s in sets] == [second["set_id"], first["set_id"]]
+    assert sets[0]["previous_set_id"] == first["set_id"] and sets[0]["source"] == "chat"
+    assert sets[1]["request"]["occasion"] == "date" and sets[1]["created_at"]
+    assert sets[1]["suggestions"] == [{"id": first["outfits"][0]["suggestion_id"], "rank": 1, "name": "A",
+                                       "item_ids": ["T-001", "B-001", "S-001"], "has_collage": True,
+                                       "chosen_at": None}]
+    assert len((await client.get("/outfit-sets", params={"limit": 1})).json()["sets"]) == 1
+    for bad in (0, 101):
+        assert (await client.get("/outfit-sets", params={"limit": bad})).status_code == 422
+    assert (await client.get("/outfit-sets", headers={"Authorization": ""})).status_code == 401
+    assert (await client.post("/outfits/1/another", headers={"Authorization": ""})).status_code == 401
+
+
+# ---------- buy-check history ----------
+
+async def test_buy_check_history(client, fakes):
+    await initial_album(fakes)
+    shop(fakes)
+    old = (await buy(client))["id"]
+    new = (await buy(client))["id"]
+    await client.post(f"/buy-check/{old}/second-opinion")
+    await client.post(f"/buy-check/{old}/second-opinion", params={"again": "true"})
+    await client.post(f"/buy-check/{old}/decision", json={"decision": "skipped"})
+    checks = (await client.get("/buy-checks")).json()["checks"]
+    assert [c["id"] for c in checks] == [new, old]
+    assert set(checks[0]) == {"id", "created_at", "url", "note", "product_name", "first_verdict", "second_opinions",
+                              "decision", "item_id"}
+    assert checks[0]["second_opinions"] == [] and checks[0]["decision"] is None
+    c = checks[1]
+    assert c["url"] == "https://shop.test/p/1" and c["note"] == "EUR 79" and c["product_name"] == "Wool Overshirt"
+    assert c["first_verdict"] == "BUY" and c["decision"] == "skipped"
+    assert [(o["verdict"], o["agree"]) for o in c["second_opinions"]] == [("SKIP", False)] * 2
+    assert c["second_opinions"][0]["requested_at"] <= c["second_opinions"][1]["requested_at"]
+    assert len((await client.get("/buy-checks", params={"limit": 1})).json()["checks"]) == 1
+    for bad in (0, 101):
+        assert (await client.get("/buy-checks", params={"limit": bad})).status_code == 422
+    assert (await client.get("/buy-checks", headers={"Authorization": ""})).status_code == 401

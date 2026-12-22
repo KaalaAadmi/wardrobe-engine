@@ -9,7 +9,7 @@ from typing import Literal
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
@@ -160,6 +160,9 @@ async def get_gaps(force: bool = False):
 
 # ---------- outfits ----------
 
+Source = Literal["chat", "today", "brief", "screen", "discord"]
+
+
 class OutfitRequest(BaseModel):
     occasion: str
     location: str | None = None
@@ -168,26 +171,44 @@ class OutfitRequest(BaseModel):
     start: str | None = None   # HH:MM
     end: str | None = None     # HH:MM
     collages: int = 2
+    source: Source = "chat"
 
 
 @app.post("/outfits", dependencies=[Depends(auth)])
 async def make_outfits(body: OutfitRequest):
     try:
         return await outfits.generate(body.occasion, body.location, body.when, body.date, body.start,
-                                      body.end, collages=max(0, min(body.collages, 5)))
+                                      body.end, collages=max(0, min(body.collages, 5)), source=body.source)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
 
 
+class Another(BaseModel):
+    source: Source | None = None  # default: the earlier set's
+    collages: int = 2
+
+
+@app.post("/outfits/{set_id}/another", dependencies=[Depends(auth)])
+async def another_outfits(set_id: int, body: Another | None = None):
+    body = body or Another()
+    return await outfits.another(set_id, body.source, collages=max(0, min(body.collages, 5)))
+
+
+@app.get("/outfit-sets", dependencies=[Depends(auth)])
+async def outfit_sets(limit: int = Query(20, ge=1, le=100)):
+    return await outfits.history(limit)
+
+
 class Wear(BaseModel):
-    item_ids: list[str]
+    item_ids: list[str] | None = None
+    suggestion_id: int | None = None
     occasion: str | None = None
     date: str | None = None
 
 
 @app.post("/wears", dependencies=[Depends(auth)])
 async def wear(body: Wear):
-    return await outfits.log_wear(body.item_ids, body.occasion, body.date)
+    return await outfits.log_wear(body.item_ids, body.occasion, body.date, body.suggestion_id)
 
 
 @app.get("/files/collages/{name:path}", dependencies=[Depends(auth)])
@@ -212,6 +233,11 @@ async def buy_check(body: BuyRequest):
     return await buycheck.check(body.url, body.image_urls, body.images_b64, body.note)
 
 
+@app.get("/buy-checks", dependencies=[Depends(auth)])
+async def buy_checks(limit: int = Query(20, ge=1, le=100)):
+    return await buycheck.history(limit)
+
+
 @app.post("/buy-check/{check_id}/second-opinion", dependencies=[Depends(auth)])
 async def buy_second_opinion(check_id: int, again: bool = False):
     return await buycheck.second_opinion(check_id, again)
@@ -223,5 +249,8 @@ class Decision(BaseModel):
 
 
 @app.post("/buy-check/{check_id}/decision", dependencies=[Depends(auth)])
-async def buy_decision(check_id: int, body: Decision):
-    return await buycheck.decide(check_id, body.decision, body.colour)
+async def buy_decision(check_id: int, body: Decision, background: BackgroundTasks):
+    out = await buycheck.decide(check_id, body.decision, body.colour)
+    if item := out.get("item"):  # the cut-out takes a while: don't keep the reply waiting for it
+        background.add_task(cutout.make, item)
+    return out

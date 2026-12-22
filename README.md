@@ -82,7 +82,10 @@ The first run is the same flow with every photo "new". When the sync finishes, t
    > **Why it works:** ecru at the neck gives contrast; dark jeans + black shoes make one long leg line.
    > **Occasion/weather fit:** smart enough for a date; the wax jacket covers the 70% rain after 8pm.
 
-7. Buttons: *Wearing #1* / *#2* … log to `wear_log`, which feeds `RECENTLY_WORN` and gap analysis `WEAR_STATS`.
+7. **Store the set.** Every set and suggestion is kept (`outfit_sets`, `outfit_suggestions`), with the request and weather it came from and who asked (`source`).
+8. Buttons: *Wearing #1* / *#2* … log to `wear_log` (send the `suggestion_id` so the pick is recorded), which feeds `RECENTLY_WORN` and gap analysis `WEAR_STATS`.
+
+**Another set** (`POST /outfits/{set_id}/another`): same request and stored weather, current wardrobe. No combination (set of item IDs) already shown anywhere in that chain of sets comes back; the code checks it. When nothing new is possible, `text` says so and `outfits` is empty.
 
 **Availability:** `T-003 out` (in the wash, lent) / `T-003 back`. Items that are out are left out of outfit requests.
 
@@ -117,7 +120,10 @@ The full schema is in `app/schema.sql` and is applied on startup. The main table
 
 - `items`: one row per physical piece. `attrs` (jsonb) is the normalised catalogue output and `overrides` (jsonb) holds your corrections. The effective item is `attrs` with `overrides` on top. Status is `active | pending | out | retired | merged`, and source is `album | purchase`.
 - `album_assets`: one row per Immich photo, with the checksum and a hash of your note, so edits to either trigger a re-catalogue.
-- `wear_log`, `buy_checks`, `gap_reports`.
+- `wear_log`, `gap_reports`.
+- `buy_checks`: one row per check, with what the reviewer would be sent. `second_opinions`: every review you asked for (`buy_checks.review` is the latest).
+- `outfit_sets`: each set's request, weather, `source` and `previous_set_id`. `outfit_suggestions`: each outfit's rank, fields, `item_ids`, collage file and `chosen_at`.
+- `items.cutout` is `ok`, `use_crop` or `none` (not made yet, or failed).
 
 IDs are assigned by the code (`T-`, `B-`, `L-`, `S-`, `A-` + three digits) and never reused.
 
@@ -135,10 +141,13 @@ Everything returns JSON. Most responses include a ready-to-post `text` field in 
 | GET | `/items/{id}/photo` | `?kind=cutout\|crop` | `cutout`: PNG with alpha, or the crop (JPEG) when there's no good cut-out. `crop`: JPEG. Long edge ≤ 1280. 404 if the item or its image doesn't exist. |
 | POST | `/items/{id}/resolve` | `{"action": "accept\|same\|discard", "target": "L-003"}` | Settle a pending item. `target` defaults to its `possible_same_as`. |
 | GET | `/gaps` | `?force=false` | Latest gap report. Regenerates only if the catalogue changed. |
-| POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2}` | 3–5 ranked outfits, with collage URLs under `/files/collages/`. Only `occasion` is required. |
+| POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2, "source": "chat"}` | 3–5 ranked outfits, stored: `set_id` and a `suggestion_id` on each. `source`: `chat\|today\|brief\|screen\|discord`, with collage URLs under `/files/collages/`. Only `occasion` is required. |
 | GET | `/files/collages/{name}` | | A collage PNG (Bearer token needed). |
-| POST | `/wears` | `{"item_ids": ["T-001","B-001"], "occasion": "date"}` | Log what you wore. |
+| POST | `/outfits/{set_id}/another` | `{"source": "discord", "collages": 2}` (body optional) | A new set for the same request, nothing repeated. Same response as `/outfits`. |
+| GET | `/outfit-sets` | `?limit=20` (1–100) | `{sets: [{id, created_at, request, source, previous_set_id, suggestions: [{id, rank, name, item_ids, has_collage, chosen_at}]}]}`, newest first. |
+| POST | `/wears` | `{"item_ids": ["T-001","B-001"], "suggestion_id": 12, "occasion": "date"}` | Log what you wore. With `suggestion_id`, marks it chosen and `item_ids` defaults to its items. |
 | POST | `/buy-check` | `{"url": "...", "image_urls": ["discord cdn url"], "images_b64": [], "note": "€79"}` | First-pass verdict (`review: null`, `second_opinion: "available"`). Returns `status: need_images` if the shop can't be read and no photos were sent. |
+| GET | `/buy-checks` | `?limit=20` (1–100) | `{checks: [{id, created_at, url, note, product_name, first_verdict, second_opinions: [{requested_at, verdict, agree}], decision, item_id}]}`, newest first. |
 | POST | `/buy-check/{id}/second-opinion` | `?again=true` | Cloud review of a stored check: `{id, requested_at, review, text}`. 502 if the reviewer fails or is unset. |
 | POST | `/buy-check/{id}/decision` | `{"decision": "bought\|skipped", "colour": "Rust"}` | Record the outcome. `bought` adds the item. |
 
@@ -149,7 +158,9 @@ YETI handles the natural language and maps it onto these endpoints:
 | You say | YETI calls |
 |---|---|
 | "what should I wear tonight, date in town" | `POST /outfits {"occasion": "date", "when": "tonight"}` |
-| "wearing number 1" | `POST /wears` with that outfit's IDs |
+| "wearing number 1" | `POST /wears` with that outfit's `suggestion_id` |
+| "another set" | `POST /outfits/{set_id}/another` |
+| "what did you suggest / say?" | `GET /outfit-sets`, `GET /buy-checks` |
 | "should I get this?" + link or photos | `POST /buy-check` |
 | "get a second opinion" | `POST /buy-check/{id}/second-opinion` |
 | "bought it" / "skipped" (reply to a verdict) | `POST /buy-check/{id}/decision` |
@@ -237,15 +248,17 @@ tests/tools/gbnf/build.sh   # optional: builds llama.cpp's schema-to-grammar con
 pytest
 ```
 
-The tests fake LiteLLM, Immich v3, DNS, the shops, Open-Meteo and Discord (respx) and run against real Postgres; outside URLs go through the real fetch guard. They cover the sync lifecycle, outfit validation and collages, buy-check with a disagreeing second opinion, the bought → photographed flow, the LiteLLM client (routing, content-only replies, retry, fallback, json_object fallback, image resizing, removed settings, required token), the fetch guard (private, loopback, link-local, CGNAT/Tailscale and Docker addresses, mapped/NAT64/6to4/Teredo, redirects to private hosts, size caps, deadline, blocked domains, a rebinding resolver, Discord CDN URLs, browserless), the Immich v3 client (filter + cursor paging, the pre-3.2 fallback, edited thumbnails, edits and note changes triggering re-catalogue), and that every stage schema converts with llama.cpp's own converter and uses only keywords it honours.
+The tests fake LiteLLM, Immich v3, DNS, the shops, Open-Meteo and Discord (respx) and run against real Postgres; outside URLs go through the real fetch guard. They cover the sync lifecycle, outfit validation and collages, buy-check with a second opinion on request, cut-outs (with a stand-in for the model), outfit history and "another set", the bought → photographed flow, the LiteLLM client (routing, content-only replies, retry, fallback, json_object fallback, image resizing, removed settings, required token), the fetch guard (private, loopback, link-local, CGNAT/Tailscale and Docker addresses, mapped/NAT64/6to4/Teredo, redirects to private hosts, size caps, deadline, blocked domains, a rebinding resolver, Discord CDN URLs, browserless), the Immich v3 client (filter + cursor paging, the pre-3.2 fallback, edited thumbnails, edits and note changes triggering re-catalogue), and that every stage schema converts with llama.cpp's own converter and uses only keywords it honours.
 
 ## Files
 
 ```
 app/main.py         FastAPI routes, auth, scheduled sync
 app/catalogue.py    Immich album sync, IDs, corrections, pending/merge
-app/outfits.py      outfit stage, ID/slot validation, chat text, collages, wear log
-app/buycheck.py     buy/skip first pass + second opinion, bought flow
+app/outfits.py      outfit stage, ID/slot validation, chat text, collages, sets, wear log
+app/buycheck.py     buy/skip first pass, second opinion on request, history, bought flow
+app/cutout.py       item crops and transparent cut-outs (rembg)
+app/imaging.py      resizing, crops, the flat-lay collage
 app/fetcher.py      product page → colourways (JSON-LD → OpenGraph → browserless)
 app/safefetch.py    the guard every outside URL goes through
 app/gaps.py         gap analysis, cached by catalogue hash
@@ -256,5 +269,6 @@ app/models.py       Pydantic models for every stage's JSON
 app/notify.py       sync/gap chat text, Discord webhook
 app/schema.sql      Postgres schema
 prompts/*.md        profile + one prompt per stage
+docs/samples/       example collages made from generated shapes
 tests/              pytest suite (tests/tools/gbnf: llama.cpp converter for schema tests)
 ```

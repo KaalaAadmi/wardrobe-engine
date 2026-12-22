@@ -104,7 +104,7 @@ def env(tmp_path, monkeypatch):
 async def pool(env):
     from app import db
     p = await db.connect(TEST_DB)
-    await p.execute("TRUNCATE items, album_assets, wear_log, buy_checks, second_opinions, gap_reports RESTART IDENTITY")
+    await p.execute("TRUNCATE items, album_assets, wear_log, buy_checks, second_opinions, gap_reports, outfit_sets, outfit_suggestions RESTART IDENTITY")
     yield p
     await db.close()
 
