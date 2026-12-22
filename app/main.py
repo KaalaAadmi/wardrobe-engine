@@ -189,6 +189,11 @@ async def buy_check(body: BuyRequest):
     return await buycheck.check(body.url, body.image_urls, body.images_b64, body.note)
 
 
+@app.post("/buy-check/{check_id}/second-opinion", dependencies=[Depends(auth)])
+async def buy_second_opinion(check_id: int, again: bool = False):
+    return await buycheck.second_opinion(check_id, again)
+
+
 class Decision(BaseModel):
     decision: str  # bought | skipped
     colour: str | None = None

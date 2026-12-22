@@ -11,7 +11,7 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
 | "Check today's date / assume typical Dublin weather" | The code adds the date, season and a **live forecast** (Open-Meteo) for the place and time. |
 | "Open the link and look at every colour" | A fetcher pulls the product page, its colourways and their images before the model sees anything. |
 | One big prompt with three modes | `profile.md` plus one prompt per stage, each returning JSON. The code validates item IDs and formats the reply. |
-| One opinion | Buy/skip runs on the local model, then a cloud model reviews it as the **second opinion**. |
+| One opinion | Buy/skip runs on the local model. When you ask, a cloud model reviews it as the **second opinion**. |
 
 ## Architecture
 
@@ -30,11 +30,11 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
                                  ┌──────────────┴──────────────┐
                                  ▼                             ▼
                   wardrobe-vision / wardrobe-text        wardrobe-review
-                  Qwen4 on the AI box (llama-swap)       cloud reviewer (buy/skip only)
+                  Qwen4 on the AI box (llama-swap)       cloud reviewer (only when asked)
 ```
 
-- **Your wardrobe photos never leave the house.** Catalogue and outfit calls go to `wardrobe-vision` / `wardrobe-text`, which LiteLLM routes to the AI box with no fallback. The reviewer only gets the text catalogue plus the shop's product images.
-- Cloud spend is buy/skip reviews only, capped by the `wardrobe` key's LiteLLM budget.
+- **Your wardrobe photos never leave the house.** Catalogue and outfit calls go to `wardrobe-vision` / `wardrobe-text`, which LiteLLM routes to the AI box with no fallback. The reviewer is only called when you ask; it gets your profile, the text catalogue and the shop's product images (plus any photos you sent with that check).
+- Cloud spend is the second opinions you ask for, capped by the `wardrobe` key's LiteLLM budget.
 - `FALLBACK_MODEL` (empty by default) names a LiteLLM route to retry the local stages on if their route fails. Your own photos would then go wherever that route goes, so leave it empty unless you mean it.
 
 ## Flow 1: catalogue sync (replaces "send batches, say all done")
@@ -96,16 +96,16 @@ The first run is the same flow with every photo "new". When the sync finishes, t
    4. Download at most 6 images, one per colourway, and record the model height and size worn if the page states them.
 2. **First pass:** **`buy_or_skip.md`** on the local vision model, with the candidate, images, catalogue and current gaps.
 3. **Code checks:** validate every `pairs` ID and count the outfits that survive. Check `redundant_with` isn't a white item (if it is, drop the redundancy finding).
-4. **Second opinion:** **`buy_review.md`** on `REVIEW_MODEL` (the cloud reviewer), with the same inputs, the first-pass JSON and the pairs check.
+4. **Store the check** (first pass only) and reply. No cloud model is called.
 5. **Render:**
 
    > **Verdict: BUY ONLY IF it hits the waistband on you** · get the **Rust**
    > Fills your #1 gap (warm mid-layer); 5 solid outfits with what you own.
    > · Colour: rust lifts you near the face; skip Stone, too close to your skin at the neck.
    > · Proportion: shot on a 6'1" model where it lands at the hip, so on you it'll cover the seat. Try it on.
-   > **Second opinion: agrees.** *(or: "Disagrees → SKIP: L-003 already does this job…")*
+   > *Second opinion available if you ask.*
 
-   If the two disagree, show both. You're the tiebreaker.
+   **Second opinion, only when you ask** (`POST /buy-check/{id}/second-opinion`): **`buy_review.md`** on `REVIEW_MODEL` (the cloud reviewer), with the profile, the text catalogue and gaps, the shop images (plus any photos you sent with that check), the first-pass JSON and the pairs check, all as stored at check time. Asking again returns the stored review; `?again=true` runs a fresh one, and both are kept. If the two disagree, show both. You're the tiebreaker.
 6. **Follow-up buttons:** *Bought* / *Skipped*.
    - **Bought** catalogues the chosen colourway's product image and adds it straight away as an `active` item (`source = purchase`), so it shows up in outfits immediately (collages use the product image). When you add a real photo to the album, the catalogue step matches it via `PENDING_PURCHASES` → `possible_same_as`. You confirm with `same`, and the purchase item takes over your photo, keeping its ID.
    - Every check is stored in `buy_checks`, so you can ask "what did you say about that jacket last week?" and gap analysis doesn't send you back to something it told you to skip.
@@ -135,7 +135,8 @@ Everything returns JSON. Most responses include a ready-to-post `text` field in 
 | GET | `/gaps` | `?force=false` | Latest gap report. Regenerates only if the catalogue changed. |
 | POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2}` | 3–5 ranked outfits, with collage URLs under `/files/collages/`. Only `occasion` is required. |
 | POST | `/wears` | `{"item_ids": ["T-001","B-001"], "occasion": "date"}` | Log what you wore. |
-| POST | `/buy-check` | `{"url": "...", "image_urls": ["discord cdn url"], "images_b64": [], "note": "€79"}` | Verdict plus second opinion. Returns `status: need_images` if the shop can't be read and no photos were sent. |
+| POST | `/buy-check` | `{"url": "...", "image_urls": ["discord cdn url"], "images_b64": [], "note": "€79"}` | First-pass verdict (`review: null`, `second_opinion: "available"`). Returns `status: need_images` if the shop can't be read and no photos were sent. |
+| POST | `/buy-check/{id}/second-opinion` | `?again=true` | Cloud review of a stored check: `{id, requested_at, review, text}`. 502 if the reviewer fails or is unset. |
 | POST | `/buy-check/{id}/decision` | `{"decision": "bought\|skipped", "colour": "Rust"}` | Record the outcome. `bought` adds the item. |
 
 Every request except `/health` needs `Authorization: Bearer <API_TOKEN>`. Errors come back as `{"error": "..."}` with 400 / 404 / 502 (502 means the model or Immich failed).
@@ -147,6 +148,7 @@ YETI handles the natural language and maps it onto these endpoints:
 | "what should I wear tonight, date in town" | `POST /outfits {"occasion": "date", "when": "tonight"}` |
 | "wearing number 1" | `POST /wears` with that outfit's IDs |
 | "should I get this?" + link or photos | `POST /buy-check` |
+| "get a second opinion" | `POST /buy-check/{id}/second-opinion` |
 | "bought it" / "skipped" (reply to a verdict) | `POST /buy-check/{id}/decision` |
 | "sync my wardrobe" | `POST /sync` |
 | "same L-006" / "accept T-015" / "discard A-004" | `POST /items/{id}/resolve` |
@@ -164,7 +166,7 @@ Every model call goes to LiteLLM (`LLM_BASE_URL`, `http://litellm:4000/v1` on th
 | buy_or_skip | `VISION_MODEL` | `wardrobe-vision` | same | ≤ 6 |
 | gaps | `TEXT_MODEL` | `wardrobe-text` | Qwen4 on the AI box, thinking off, no fallback | none |
 | outfits | `TEXT_MODEL` | `wardrobe-text` | same | none |
-| buy_review | `REVIEW_MODEL` | `wardrobe-review` | a cloud vision model (Gemini Flash for now), no fallback | ≤ 6 |
+| buy_review (only when you ask) | `REVIEW_MODEL` | `wardrobe-review` | a cloud vision model (Gemini Flash for now), no fallback. Receives the profile, the text catalogue and the shop images (plus photos you sent with that check) | ≤ 6 |
 
 - **The key:** a LiteLLM virtual key allowed only the three routes, with a $5 budget (ENV-SETUP.md → wardrobe in `homelab-new`):
   ```bash
@@ -175,7 +177,7 @@ Every model call goes to LiteLLM (`LLM_BASE_URL`, `http://litellm:4000/v1` on th
 - **Replies:** only `message.content` is read. llama.cpp puts any reasoning in `message.reasoning_content`, which is ignored; `<think>` blocks are still stripped as a safety net.
 - **Structured output:** each stage's schema goes out as `response_format` `json_schema`, which llama.cpp turns into a grammar. The schema sent is flattened for llama.cpp's converter: every `$ref` inlined (no `$defs`, so no cycles), objects closed with `additionalProperties: false`, and only keywords the converter honours (it silently ignores the rest), so the grammar enforces the enums, the 1–5 formality range and the three-gap cap. If a route rejects `json_schema`, the client retries once with `json_object`. Off-list enum values are mapped to the closest allowed value, and invalid output gets one retry with the error attached.
 - **Timeouts and retries:** 180 s per call, because the first call after llama-swap loads the model can take a minute. A connection error is retried once; after that, or on a 5xx/429 from LiteLLM, the call fails and the API returns 502. A 4xx (bad key, model not allowed) fails straight away.
-- **`FALLBACK_MODEL`:** empty means off. Set it to a LiteLLM route name to retry the catalogue, buy_or_skip, gaps and outfits stages there when their route fails. **That sends your own wardrobe photos to wherever that route goes, usually a cloud provider.** The reviewer never falls back: if `REVIEW_MODEL` fails or is empty, buy-checks still return and say the second opinion is unavailable.
+- **`FALLBACK_MODEL`:** empty means off. Set it to a LiteLLM route name to retry the catalogue, buy_or_skip, gaps and outfits stages there when their route fails. **That sends your own wardrobe photos to wherever that route goes, usually a cloud provider.** The reviewer never falls back: if `REVIEW_MODEL` fails or is empty, buy-checks are unaffected and the second-opinion route returns 502.
 - **Images:** every image is resized so its long edge is at most 1280 px and re-encoded as JPEG quality 85 before it's sent, and a call carries at most 6. Qwen4 caps an image at about 2,100 tokens, so the largest buy-check stays well inside a 32K request slot.
 - **Temperature:** 0.2 for catalogue, 0.4 for gaps, 0.6 for outfits (you want variety), 0.3 for buy/skip, 0.2 for the review.
 

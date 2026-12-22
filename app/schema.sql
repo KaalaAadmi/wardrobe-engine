@@ -55,3 +55,16 @@ CREATE TABLE IF NOT EXISTS gap_reports (
     catalogue_hash text NOT NULL,
     report         jsonb NOT NULL
 );
+
+-- buy_checks.review holds the latest second opinion; second_opinions keeps every one.
+ALTER TABLE buy_checks ADD COLUMN IF NOT EXISTS review_input text;   -- what the reviewer is sent
+CREATE TABLE IF NOT EXISTS second_opinions (
+    id           serial PRIMARY KEY,
+    check_id     int NOT NULL REFERENCES buy_checks(id) ON DELETE CASCADE,
+    requested_at timestamptz NOT NULL DEFAULT now(),
+    review       jsonb NOT NULL
+);
+-- Reviews made before this table existed.
+INSERT INTO second_opinions (check_id, requested_at, review)
+SELECT id, created_at, review FROM buy_checks b
+WHERE jsonb_typeof(review) = 'object' AND NOT EXISTS (SELECT 1 FROM second_opinions s WHERE s.check_id = b.id);

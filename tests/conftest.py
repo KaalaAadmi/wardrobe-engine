@@ -31,6 +31,11 @@ IP = {
 }
 
 
+# Stub prompts: the real prompts/ hold a private profile and are never read by tests.
+STAGES = {"catalogue": "catalogue one photo", "gaps": "gap analysis", "outfits": "outfit generator",
+          "buy_or_skip": "buy or skip (first pass)", "buy_review": "buy or skip (second opinion)"}
+
+
 def jpeg(colour=(200, 200, 200), size=(400, 600)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, colour).save(buf, "JPEG")
@@ -52,6 +57,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CACHE_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("PUBLIC_BASE_URL", "http://wardrobe.test")
     monkeypatch.setenv("SYNC_CRON", "")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "profile.md").write_text("STUB PROFILE")
+    for stage, heading in STAGES.items():
+        (prompts / f"{stage}.md").write_text(f"# Stage: {heading}\n")
+    monkeypatch.setenv("PROMPTS_DIR", str(prompts))
     from app.config import get_settings
     get_settings.cache_clear()
     yield
@@ -62,7 +73,7 @@ def env(tmp_path, monkeypatch):
 async def pool(env):
     from app import db
     p = await db.connect(TEST_DB)
-    await p.execute("TRUNCATE items, album_assets, wear_log, buy_checks, gap_reports RESTART IDENTITY")
+    await p.execute("TRUNCATE items, album_assets, wear_log, buy_checks, second_opinions, gap_reports RESTART IDENTITY")
     yield p
     await db.close()
 
