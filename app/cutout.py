@@ -35,6 +35,7 @@ _lock = threading.Lock()
 
 @lru_cache(maxsize=1)
 def _model():
+    import onnxruntime as ort
     from rembg import download, new_session
     from rembg.sessions import sessions_class
 
@@ -47,7 +48,9 @@ def _model():
     cls = next((c for c in sessions_class if c.name() == name), None)
     if cls is None or not cls.is_local():
         raise RuntimeError(f"CUTOUT_MODEL {name!r} isn't a local rembg model")
-    return new_session(name)
+    options = ort.SessionOptions()
+    options.enable_cpu_mem_arena = options.enable_mem_pattern = False  # about halves peak memory on BiRefNet
+    return new_session(name, sess_opts=options)
 
 
 def segment(img: Image.Image) -> Image.Image:
