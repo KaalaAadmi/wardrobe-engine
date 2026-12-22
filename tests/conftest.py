@@ -32,7 +32,9 @@ IP = {
 }
 
 
-# Stub prompts: the real prompts/ hold a private profile and are never read by tests.
+# Stub prompts: the real prompts/ hold a private profile and are never read by tests. The app's
+# default points at them, so point it nowhere for anything the `env` fixture doesn't cover.
+os.environ["PROMPTS_DIR"] = NO_PROMPTS = "/nonexistent/prompts"
 STAGES = {"catalogue": "catalogue one photo", "gaps": "gap analysis", "outfits": "outfit generator",
           "buy_or_skip": "buy or skip (first pass)", "buy_review": "buy or skip (second opinion)"}
 
