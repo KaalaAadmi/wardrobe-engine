@@ -29,7 +29,8 @@ async def scheduled_sync() -> None:
         log.exception("scheduled sync failed")
         await notify.post(f"**Wardrobe sync failed:** {str(e)[:300]}")
         return
-    if summary.get("changed") or summary.get("errors") or summary.get("pending"):
+    # not "pending" alone: new ones count as changed, and old ones would be re-posted on every run
+    if summary.get("changed") or summary.get("errors"):
         await notify.post(notify.render_sync(summary))
     await catalogue.make_cutouts()
 

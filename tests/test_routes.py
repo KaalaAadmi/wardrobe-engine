@@ -261,6 +261,24 @@ async def test_scheduled_sync_cuts_out_even_with_nothing_to_report(client, fakes
     assert len(segmenter) == 1
 
 
+@pytest.mark.parametrize(("changed", "posts"), [(False, 0), (True, 1)])
+async def test_scheduled_sync_does_not_repost_old_pending_items(client, monkeypatch, changed, posts):
+    from app import main
+    sent = []
+
+    async def summary():
+        return {"changed": changed, "errors": [], "pending": [{"id": "T-001"}]}
+
+    async def post(text):
+        sent.append(text)
+
+    monkeypatch.setattr(catalogue, "sync", summary)
+    monkeypatch.setattr(main.notify, "post", post)
+    monkeypatch.setattr(main.notify, "render_sync", lambda s: "report")
+    await main.scheduled_sync()
+    assert len(sent) == posts
+
+
 @pytest.mark.parametrize("seen_as", ["on_body", "product_shot"])
 async def test_a_shop_photo_with_a_model_in_it_is_not_cut_out(client, fakes, segmenter, seen_as):
     await initial_album(fakes)
