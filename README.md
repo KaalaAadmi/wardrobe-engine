@@ -39,7 +39,11 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
 
 ## Flow 1: catalogue sync (replaces "send batches, say all done")
 
-**Triggers:** a schedule (`SYNC_CRON`, default every 6 h), the `sync wardrobe` command, and automatically after you say "bought" on a verdict.
+**Triggers:** a schedule (`SYNC_CRON`), the `sync wardrobe` command, and automatically after you say "bought" on a verdict.
+
+**Set `SYNC_CRON=*/15 * * * *`** so a photo you add to the album is ready within about 15 minutes (plus the cataloguing and cut-out time). The built-in default is every 6 h. A run with nothing new only lists the album: no model calls, no cut-outs. A scheduled run posts to `NOTIFY_WEBHOOK_URL` only when something changed or failed, so a photo that keeps failing is reported on every run until you fix or remove it.
+
+There's no webhook to use instead: Immich v3 has a webhook action in its workflows, but no released "added to album" trigger to fire it ([immich#30524](https://github.com/immich-app/immich/pull/30524) was still open on 23 December 2026).
 
 1. **List the album.** `GET /api/albums/{WARDROBE_ALBUM_ID}` checks the album exists (in Immich v3 it no longer returns assets), then `POST /api/search/metadata` with `filter.albumIds.any` and `withExif` pages through the photos by cursor. Servers before v3.2 get the older `albumIds`/`page` form. Each photo's change key is its checksum plus thumbhash, so an edit made in Immich counts as a change.
 2. **Diff** against the `album_assets` table:
@@ -52,7 +56,7 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
    - call **`catalogue.md`** on the local vision model, with `EXISTING_ITEMS` (active + pending purchases)
    - validate the JSON (schema-constrained output plus Pydantic), retrying once if it fails
    - **the code assigns IDs**: `T-` tops, `B-` bottoms, `L-` layers, `S-` shoes, `A-` accessories
-4. **Cut-out.** After the sync has replied (and, for scheduled syncs, posted its report), each new or edited item is cut out of its photo, one at a time in the background, (`rembg` on the CPU, `CUTOUT_MODEL`) and saved as a transparent PNG in the cache volume, keyed by the photo's checksum and the item's box. Photos catalogued as `on_body` (mirror selfies) or `mixed` are never cut out: the item uses its plain crop. So does one whose mask looks wrong. A failed cut-out never fails the sync and is retried next time. `PATCH /items/{id}` with `{"cutout": "use_crop"}` or `{"cutout": "redo"}` overrides it.
+4. **Cut-out.** Made once, when a photo is added to the album or edited (or on `redo`), then reused: collages, `GET /items/{id}/photo` and "another set" read the stored file, and no request runs the model (an item without a cut-out shows its crop). After the sync has replied (and, for scheduled syncs, posted its report), the items are cut out one at a time in a child process (`rembg` on the CPU, `CUTOUT_MODEL`) that exits after the batch, and saved as transparent PNGs in the cache volume (`~/volumes/wardrobe/cutouts/` on the box, `/app/data/cutouts/` in the container), keyed by the photo's checksum and the item's box. If the child dies or uses more than `CUTOUT_MAX_MEMORY_MB`, that item keeps its crop (`use_crop`) until you `redo` it or edit its photo; the API keeps serving. Photos catalogued as `on_body` (mirror selfies) or `mixed` are never cut out: the item uses its plain crop. So does one whose mask looks wrong. A failed cut-out never fails the sync and is retried next time. `PATCH /items/{id}` with `{"cutout": "use_crop"}` or `{"cutout": "redo"}` overrides it.
 5. **Auto-accept vs. ask.** An item goes straight to `active` unless it has `confidence < AUTO_ACCEPT_CONFIDENCE` (0.7) or a `possible_same_as`. Those land as `pending`. Items whose fit can't be judged (`top_length` / `rise` / `leg` unknown, which is normal for flat lays) still go `active`, and the report lists them so you can add an on-body photo or an Immich note.
 6. **Report back in chat:** "Added 7 (T-012…S-004). 2 need a look:", then `same <id>` / `accept <id>` / `discard <id>` for each pending item. Corrections like `T-014 colour: navy` go into `overrides`, which always win over model output and survive re-syncs. Scheduled syncs post this report to `NOTIFY_WEBHOOK_URL` (only when something changed, failed or needs a look).
 7. If anything changed, **re-run `gaps.md`** and include the gap list in the same message.
@@ -137,8 +141,8 @@ Everything returns JSON. Most responses include a ready-to-post `text` field in 
 | POST | `/sync` | | Catalogue sync now. Returns added/updated/retired/pending/fit_unknown/gaps plus `text`. |
 | GET | `/catalogue` | `?format=json\|md&status=active,out,pending` | Catalogue. `md` is the old `ID \| Category \| Item \| Colour \| Fit/cut \| Notes` table. |
 | GET | `/items/{id}` | | One item. |
-| PATCH | `/items/{id}` | `{"overrides": {"colour": "navy"}, "status": "out", "cutout": "use_crop\|redo"}` | Corrections, status `out` / `back` / `retired`, and the cut-out override. |
-| GET | `/items/{id}/photo` | `?kind=cutout\|crop` | `cutout`: PNG with alpha, or the crop (JPEG) when there's no good cut-out. `crop`: JPEG. Long edge ≤ 1280. 404 if the item or its image doesn't exist. |
+| PATCH | `/items/{id}` | `{"overrides": {"colour": "navy"}, "status": "out", "cutout": "use_crop\|redo"}` | Corrections, status `out` / `back` / `retired`, and the cut-out override. `redo` replies with `cutout: "none"` and cuts after the reply. |
+| GET | `/items/{id}/photo` | `?kind=cutout\|crop` | `cutout`: the stored PNG with alpha, or the crop (JPEG) when there's no good cut-out. `crop`: JPEG. Long edge ≤ 1280. 404 if the item or its image doesn't exist. |
 | POST | `/items/{id}/resolve` | `{"action": "accept\|same\|discard", "target": "L-003"}` | Settle a pending item. `target` defaults to its `possible_same_as`. |
 | GET | `/gaps` | `?force=false` | Latest gap report. Regenerates only if the catalogue changed. |
 | POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2, "source": "chat"}` | 3–5 ranked outfits, stored: `set_id` and a `suggestion_id` on each. `source`: `chat\|today\|brief\|screen\|discord`, with collage URLs under `/files/collages/`. Only `occasion` is required. |
@@ -235,7 +239,18 @@ The code lives in its own repo; the deployment lives in `homelab-new` (`docker/w
    - The data folder is mounted `:Z` (SELinux on Fedora: without it the container can't write there). `prompts/` is mounted read-only with `:z` from `WARDROBE_SRC`, so edits to `profile.md` apply on the next request without a rebuild, and code-server can still open the folder.
    - **No published port.** YETI calls `http://wardrobe-engine:8000` on `homelab`. For debugging only, uncomment `127.0.0.1:8098:8000` in the compose file (8095 is Music Assistant's).
    - Immich is reached on its published port at `http://host.docker.internal:2283` (`extra_hosts: host-gateway`), like ShotListed.
-**Cut-out model:** the build downloads the `CUTOUT_MODEL` weights into the image (`birefnet-general` is about 1 GB), so it needs internet access; nothing is downloaded after that. To change models, rebuild with `--build-arg CUTOUT_MODEL=<name>`. While cutting out, `birefnet-general` needs several GB of RAM (7.6 GB peak measured on a Mac), so check the container has that free; `birefnet-general-lite` is smaller. After the first sync replies, every item is cut out one at a time in the background, which can take a long while; items show their crop until then.
+**Cut-out model:** the build downloads the `CUTOUT_MODEL` weights into the image (`birefnet-general` is about 1 GB), so it needs internet access; nothing is downloaded after that. To change models, rebuild with `--build-arg CUTOUT_MODEL=<name>`. While cutting out, `birefnet-general` needs several GB of RAM (7.6 GB peak measured on a Mac); **on a box short of memory use `birefnet-general-lite`**. `CUTOUT_MAX_MEMORY_MB` (default 10240) caps the cut-out process: keep it above the model's peak, or every item ends up on its crop. After raising it or changing model, `redo` the items that were stopped. Give the service a memory limit with room for one cut-out plus the API, and pass the model to the build, in `docker/wardrobe/compose.yaml` (homelab repo):
+
+```yaml
+  wardrobe-engine:
+    build:
+      context: ${WARDROBE_SRC:-${HOME}/projects/wardrobe-engine}
+      args:
+        CUTOUT_MODEL: ${CUTOUT_MODEL:-birefnet-general}   # set CUTOUT_MODEL in .env to switch
+    mem_limit: 11g                                        # CUTOUT_MAX_MEMORY_MB + about 1 GB
+```
+
+After the first sync replies, every item is cut out one at a time in the background, which can take a long while; items show their crop until then.
 7. **First sync:** `docker exec wardrobe-engine sh -c 'curl -s -X POST localhost:8000/sync -H "Authorization: Bearer $API_TOKEN"' | jq -r .text`, then check `GET /catalogue?format=md` the same way. The first run catalogues every photo one at a time on the AI box, so expect a few minutes.
 
 Updating: `cd ~/projects/wardrobe-engine && git pull && cd ~/homelab/docker/wardrobe && docker compose up -d --build`.
@@ -249,7 +264,7 @@ tests/tools/gbnf/build.sh   # optional: builds llama.cpp's schema-to-grammar con
 pytest
 ```
 
-The tests fake LiteLLM, Immich v3, DNS, the shops, Open-Meteo and Discord (respx) and run against real Postgres; outside URLs go through the real fetch guard. They cover the sync lifecycle, outfit validation and collages, buy-check with a second opinion on request, cut-outs (with a stand-in for the model), outfit history and "another set", the bought → photographed flow, the LiteLLM client (routing, content-only replies, retry, fallback, json_object fallback, image resizing, removed settings, required token), the fetch guard (private, loopback, link-local, CGNAT/Tailscale and Docker addresses, mapped/NAT64/6to4/Teredo, redirects to private hosts, size caps, deadline, blocked domains, a rebinding resolver, Discord CDN URLs, browserless), the Immich v3 client (filter + cursor paging, the pre-3.2 fallback, edited thumbnails, edits and note changes triggering re-catalogue), and that every stage schema converts with llama.cpp's own converter and uses only keywords it honours.
+The tests fake LiteLLM, Immich v3, DNS, the shops, Open-Meteo and Discord (respx) and run against real Postgres; outside URLs go through the real fetch guard. They cover the sync lifecycle, outfit validation and collages, buy-check with a second opinion on request, cut-outs (with a stand-in for the model, including a child process that dies or passes its memory cap), outfit history and "another set", the bought → photographed flow, the LiteLLM client (routing, content-only replies, retry, fallback, json_object fallback, image resizing, removed settings, required token), the fetch guard (private, loopback, link-local, CGNAT/Tailscale and Docker addresses, mapped/NAT64/6to4/Teredo, redirects to private hosts, size caps, deadline, blocked domains, a rebinding resolver, Discord CDN URLs, browserless), the Immich v3 client (filter + cursor paging, the pre-3.2 fallback, edited thumbnails, edits and note changes triggering re-catalogue), and that every stage schema converts with llama.cpp's own converter and uses only keywords it honours.
 
 ## Files
 
