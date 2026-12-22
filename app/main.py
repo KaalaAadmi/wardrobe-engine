@@ -4,15 +4,16 @@ from __future__ import annotations
 import hmac
 import logging
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import buycheck, catalogue, db, gaps, immich, notify, outfits
+from . import buycheck, catalogue, cutout, db, gaps, immich, notify, outfits
 from .config import get_settings
 from .immich import ImmichError
 from .llm import LLMError
@@ -120,11 +121,29 @@ async def get_item(item_id: str):
 class ItemPatch(BaseModel):
     overrides: dict | None = None
     status: str | None = None  # active | back | out | retired
+    cutout: str | None = None  # use_crop | redo
 
 
 @app.patch("/items/{item_id}", dependencies=[Depends(auth)])
 async def patch_item(item_id: str, body: ItemPatch):
-    return await catalogue.update_item(item_id, body.overrides, body.status)
+    if body.cutout not in (None, "use_crop", "redo"):
+        raise catalogue.BadRequest("cutout must be use_crop or redo")
+    item = await catalogue.update_item(item_id, body.overrides, body.status)
+    if body.cutout:
+        await cutout.force(item, body.cutout)
+        item = await catalogue.get_item(item_id)
+    return item
+
+
+@app.get("/items/{item_id}/photo", dependencies=[Depends(auth)])
+async def item_photo(item_id: str, kind: Literal["cutout", "crop"] = "cutout"):
+    item = await catalogue.get_item(item_id)
+    if kind == "cutout" and (path := await cutout.good(item)):
+        return FileResponse(path, media_type="image/png")
+    data = await cutout.jpeg_crop(item)
+    if data is None:
+        raise catalogue.NotFound(f"no image for {item['id']}")
+    return Response(data, media_type="image/jpeg")
 
 
 class Resolve(BaseModel):

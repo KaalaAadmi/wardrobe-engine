@@ -68,3 +68,8 @@ CREATE TABLE IF NOT EXISTS second_opinions (
 INSERT INTO second_opinions (check_id, requested_at, review)
 SELECT id, created_at, review FROM buy_checks b
 WHERE jsonb_typeof(review) = 'object' AND NOT EXISTS (SELECT 1 FROM second_opinions s WHERE s.check_id = b.id);
+
+-- Cut-outs: ok | use_crop | none (not made yet, or failed). cutout_forced = you chose the crop.
+ALTER TABLE items ADD COLUMN IF NOT EXISTS cutout text NOT NULL DEFAULT 'none';
+ALTER TABLE items ADD COLUMN IF NOT EXISTS cutout_forced boolean NOT NULL DEFAULT false;
+ALTER TABLE items ADD COLUMN IF NOT EXISTS photo_type text;   -- purchases only; album photos use album_assets

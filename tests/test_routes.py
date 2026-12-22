@@ -1,12 +1,15 @@
 """The routes YETI needs: second opinions, history, photos, collages, outfit sets."""
 from __future__ import annotations
 
+import io
+
 import httpx
 import pytest
+from PIL import Image, ImageDraw
 
-from app import db
-from tests.conftest import IP, LLM, jpeg
-from tests.test_flows import SHOP, initial_album
+from app import catalogue, cutout, db
+from tests.conftest import IP, jpeg, shape
+from tests.test_flows import COAT, GAPS, SHOP, initial_album
 
 H = {"Authorization": "Bearer test-token"}
 
@@ -97,3 +100,136 @@ async def test_second_opinion_502_when_the_reviewer_is_unavailable(client, fakes
 async def test_second_opinion_unknown_check_and_auth(client, fakes):
     assert (await client.post("/buy-check/999/second-opinion")).status_code == 404
     assert (await client.post("/buy-check/999/second-opinion", headers={"Authorization": ""})).status_code == 401
+
+
+# ---------- cut-outs ----------
+
+def one_photo(fakes, photo_type="hanger", image=None, **item):
+    """An album with one photo, catalogued as `photo_type`. Returns the FakeImmich."""
+    imm = fakes["immich"]
+    imm.add("a-coat", "coat", image=image or shape())
+    fakes["llm"].handlers.update({"catalogue": {"photo_type": photo_type, "items": [{**COAT, **item}]}, "gaps": GAPS})
+    return imm
+
+
+def picture(response) -> Image.Image:
+    assert response.status_code == 200, response.text
+    return Image.open(io.BytesIO(response.content))
+
+
+async def test_cutout_has_transparent_corners(client, fakes):
+    one_photo(fakes, image=shape(size=(1200, 1600), texture=False))
+    await catalogue.sync()
+    assert (await client.get("/items/L-001")).json()["cutout"] == "ok"
+    r = await client.get("/items/L-001/photo")
+    img = picture(r)
+    assert r.headers["content-type"] == "image/png" and img.mode == "RGBA" and max(img.size) <= 1280
+    w, h = img.size
+    assert {img.getpixel(p)[3] for p in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]} == {0}
+    assert img.getpixel((w // 2, h // 2))[3] == 255
+    crop = await client.get("/items/L-001/photo", params={"kind": "crop"})
+    assert crop.headers["content-type"] == "image/jpeg" and max(picture(crop).size) <= 1280
+
+
+async def test_cutout_cached_by_checksum_and_recut_after_an_edit(client, fakes, segmenter):
+    imm = one_photo(fakes)
+    await catalogue.sync()
+    first = (await client.get("/items/L-001/photo")).content
+    imm.assets["a-coat"]["note"] = "overshirt"  # re-catalogued, but the same pixels and box
+    await catalogue.sync()
+    await client.get("/items/L-001/photo")
+    assert len(segmenter) == 1 and (await client.get("/items/L-001/photo")).content == first
+
+    imm.assets["a-coat"].update(checksum="c2", image=shape(rect=(0.3, 0.2, 0.7, 0.8)))
+    await catalogue.sync()
+    second = (await client.get("/items/L-001/photo")).content
+    assert len(segmenter) == 2 and second != first and second.startswith(b"\x89PNG")
+
+
+async def test_failed_cutout_never_fails_the_sync_and_is_retried(client, fakes, monkeypatch):
+    one_photo(fakes)
+    real = cutout.segment
+
+    def boom(img):
+        raise MemoryError("model fell over")
+
+    monkeypatch.setattr(cutout, "segment", boom)
+    s = await catalogue.sync()
+    assert s["added"] == ["L-001"] and s["errors"] == []
+    assert (await client.get("/items/L-001")).json()["cutout"] == "none"
+    assert picture(await client.get("/items/L-001/photo")).format == "JPEG"
+    monkeypatch.setattr(cutout, "segment", real)
+    await catalogue.sync()
+    assert picture(await client.get("/items/L-001/photo")).format == "PNG"
+
+
+@pytest.mark.parametrize("rect", [(0.5, 0.5, 0.52, 0.52), (-0.1, -0.1, 1.1, 1.1), (-0.1, -0.1, 0.8, 1.1)])
+async def test_suspicious_mask_falls_back_to_the_crop(client, fakes, monkeypatch, rect):
+    one_photo(fakes)
+
+    def mask(img):  # too small; everything; touching three edges
+        m = Image.new("L", img.size, 0)
+        w, h = img.size
+        ImageDraw.Draw(m).rectangle([rect[0] * w, rect[1] * h, rect[2] * w, rect[3] * h], fill=255)
+        return m
+
+    monkeypatch.setattr(cutout, "segment", mask)
+    await catalogue.sync()
+    assert (await client.get("/items/L-001")).json()["cutout"] == "use_crop"
+    assert picture(await client.get("/items/L-001/photo")).format == "JPEG"
+
+
+@pytest.mark.parametrize("photo_type", ["on_body", "mirror_selfie", "mixed", "something new"])
+async def test_photos_of_a_person_are_never_cut_out(client, fakes, segmenter, photo_type):
+    one_photo(fakes, photo_type=photo_type)
+    await catalogue.sync()
+    assert (await client.get("/items/L-001")).json()["cutout"] == "use_crop"
+    r = await client.patch("/items/L-001", json={"cutout": "redo"})
+    assert r.json()["cutout"] == "use_crop" and not segmenter
+    assert picture(await client.get("/items/L-001/photo")).format == "JPEG"
+
+
+async def test_patch_forces_the_crop_until_redo(client, fakes, segmenter):
+    imm = one_photo(fakes)
+    await catalogue.sync()
+    r = await client.patch("/items/L-001", json={"cutout": "use_crop"})
+    assert r.json()["cutout"] == "use_crop"
+    imm.assets["a-coat"].update(checksum="c2")  # an edit doesn't undo your choice
+    await catalogue.sync()
+    assert picture(await client.get("/items/L-001/photo")).format == "JPEG" and len(segmenter) == 1
+    assert (await client.patch("/items/L-001", json={"cutout": "redo"})).json()["cutout"] == "ok"
+    assert picture(await client.get("/items/L-001/photo")).format == "PNG" and len(segmenter) == 2
+
+    r = await client.patch("/items/L-001", json={"cutout": "nope", "status": "out"})
+    assert r.status_code == 400 and (await client.get("/items/L-001")).json()["status"] == "active"
+
+
+async def test_photo_route_404_and_401(client, fakes):
+    assert (await client.get("/items/T-404/photo")).status_code == 404
+    await db.pool().execute("INSERT INTO items (id, attrs, status, source) VALUES ('T-009', $1, 'active', 'purchase')",
+                            {"category": "top"})
+    r = await client.get("/items/T-009/photo")
+    assert r.status_code == 404 and r.json()["error"]
+    assert (await client.get("/items/T-009/photo", headers={"Authorization": ""})).status_code == 401
+
+
+async def test_purchase_returns_its_product_image_cut_out(client, fakes):
+    await initial_album(fakes)
+    shop(fakes)
+    fakes["router"].get(f"https://{IP['shop.test']}/img/rust.jpg").mock(
+        return_value=httpx.Response(200, content=shape(fg=(180, 80, 40))))
+
+    def catalogue_shop_shot(text):
+        return {"photo_type": "product_shot", "items": [{**COAT, "name": "rust jacket"}]}
+
+    check_id = (await buy(client))["id"]
+    fakes["llm"].handlers["catalogue"] = catalogue_shop_shot
+    item = (await client.post(f"/buy-check/{check_id}/decision", json={"decision": "bought"})).json()["item"]
+    assert item["cutout"] == "ok"
+    assert picture(await client.get(f"/items/{item['id']}/photo")).mode == "RGBA"
+
+
+def test_model_weights_are_never_downloaded_at_run_time(env, tmp_path, monkeypatch):
+    monkeypatch.setenv("U2NET_HOME", str(tmp_path / "no-weights"))
+    with pytest.raises(RuntimeError, match="nothing is downloaded"):
+        cutout._model()

@@ -6,7 +6,7 @@ import base64
 import logging
 from pathlib import Path
 
-from . import catalogue, db, fetcher, gaps, safefetch
+from . import catalogue, cutout, db, fetcher, gaps, safefetch
 from .config import get_settings
 from .imaging import to_jpeg
 from .llm import call_stage
@@ -273,7 +273,8 @@ async def decide(check_id: int, decision: str, colour: str | None = None) -> dic
     best = max(result.items, key=lambda i: i.confidence).model_copy(update={"possible_same_as": None, "box": None})
     async with db.pool().acquire() as conn, conn.transaction():
         new_id = await catalogue.insert_item(conn, best, asset_id=None, source="purchase", status="active",
-                                             product_image=str(img_path))
+                                             product_image=str(img_path), photo_type=result.photo_type)
         await conn.execute("UPDATE buy_checks SET decision='bought', item_id=$2 WHERE id=$1", check_id, new_id)
+    await cutout.make(await catalogue.get_item(new_id))
     return {"decision": "bought", "item": await catalogue.get_item(new_id),
             "text": f"Added as {new_id}. Add a photo of it to the wardrobe album and I'll link it on the next sync."}

@@ -52,9 +52,10 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
    - call **`catalogue.md`** on the local vision model, with `EXISTING_ITEMS` (active + pending purchases)
    - validate the JSON (schema-constrained output plus Pydantic), retrying once if it fails
    - **the code assigns IDs**: `T-` tops, `B-` bottoms, `L-` layers, `S-` shoes, `A-` accessories
-4. **Auto-accept vs. ask.** An item goes straight to `active` unless it has `confidence < AUTO_ACCEPT_CONFIDENCE` (0.7) or a `possible_same_as`. Those land as `pending`. Items whose fit can't be judged (`top_length` / `rise` / `leg` unknown, which is normal for flat lays) still go `active`, and the report lists them so you can add an on-body photo or an Immich note.
-5. **Report back in chat:** "Added 7 (T-012…S-004). 2 need a look:", then `same <id>` / `accept <id>` / `discard <id>` for each pending item. Corrections like `T-014 colour: navy` go into `overrides`, which always win over model output and survive re-syncs. Scheduled syncs post this report to `NOTIFY_WEBHOOK_URL` (only when something changed, failed or needs a look).
-6. If anything changed, **re-run `gaps.md`** and include the gap list in the same message.
+4. **Cut-out.** Each new or edited item is cut out of its photo (`rembg` on the CPU, `CUTOUT_MODEL`) and saved as a transparent PNG in the cache volume, keyed by the photo's checksum and the item's box. Photos catalogued as `on_body` (mirror selfies) or `mixed` are never cut out: the item uses its plain crop. So does one whose mask looks wrong. A failed cut-out never fails the sync and is retried next time. `PATCH /items/{id}` with `{"cutout": "use_crop"}` or `{"cutout": "redo"}` overrides it.
+5. **Auto-accept vs. ask.** An item goes straight to `active` unless it has `confidence < AUTO_ACCEPT_CONFIDENCE` (0.7) or a `possible_same_as`. Those land as `pending`. Items whose fit can't be judged (`top_length` / `rise` / `leg` unknown, which is normal for flat lays) still go `active`, and the report lists them so you can add an on-body photo or an Immich note.
+6. **Report back in chat:** "Added 7 (T-012…S-004). 2 need a look:", then `same <id>` / `accept <id>` / `discard <id>` for each pending item. Corrections like `T-014 colour: navy` go into `overrides`, which always win over model output and survive re-syncs. Scheduled syncs post this report to `NOTIFY_WEBHOOK_URL` (only when something changed, failed or needs a look).
+7. If anything changed, **re-run `gaps.md`** and include the gap list in the same message.
 
 The first run is the same flow with every photo "new". When the sync finishes, that's your "all done".
 
@@ -130,7 +131,8 @@ Everything returns JSON. Most responses include a ready-to-post `text` field in 
 | POST | `/sync` | | Catalogue sync now. Returns added/updated/retired/pending/fit_unknown/gaps plus `text`. |
 | GET | `/catalogue` | `?format=json\|md&status=active,out,pending` | Catalogue. `md` is the old `ID \| Category \| Item \| Colour \| Fit/cut \| Notes` table. |
 | GET | `/items/{id}` | | One item. |
-| PATCH | `/items/{id}` | `{"overrides": {"colour": "navy"}, "status": "out"}` | Corrections, and status `out` / `back` / `retired`. |
+| PATCH | `/items/{id}` | `{"overrides": {"colour": "navy"}, "status": "out", "cutout": "use_crop\|redo"}` | Corrections, status `out` / `back` / `retired`, and the cut-out override. |
+| GET | `/items/{id}/photo` | `?kind=cutout\|crop` | `cutout`: PNG with alpha, or the crop (JPEG) when there's no good cut-out. `crop`: JPEG. Long edge ≤ 1280. 404 if the item or its image doesn't exist. |
 | POST | `/items/{id}/resolve` | `{"action": "accept\|same\|discard", "target": "L-003"}` | Settle a pending item. `target` defaults to its `possible_same_as`. |
 | GET | `/gaps` | `?force=false` | Latest gap report. Regenerates only if the catalogue changed. |
 | POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2}` | 3–5 ranked outfits, with collage URLs under `/files/collages/`. Only `occasion` is required. |

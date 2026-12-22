@@ -14,7 +14,7 @@ import socket
 import httpx
 import pytest
 import respx
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL", "postgresql://postgres@localhost:54329/wardrobe_test")
 LLM = "http://litellm.test/v1/chat/completions"
@@ -40,6 +40,37 @@ def jpeg(colour=(200, 200, 200), size=(400, 600)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, colour).save(buf, "JPEG")
     return buf.getvalue()
+
+
+def shape(bg=(235, 235, 235), fg=(40, 60, 140), size=(600, 800), rect=(0.2, 0.15, 0.8, 0.85),
+          texture=False) -> bytes:
+    """A generated "garment": a rounded shape on a plain or lightly textured background."""
+    img = Image.new("RGB", size, bg)
+    d = ImageDraw.Draw(img)
+    if texture:
+        for x in range(0, size[0], 12):
+            d.line([(x, 0), (x, size[1])], fill=tuple(v - 12 for v in bg), width=4)
+    w, h = size
+    d.rounded_rectangle([rect[0] * w, rect[1] * h, rect[2] * w, rect[3] * h], radius=40, fill=fg)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=95)
+    return buf.getvalue()
+
+
+@pytest.fixture(autouse=True)
+def segmenter(monkeypatch):
+    """Stands in for the rembg model: foreground is whatever differs from the top-left pixel."""
+    from app import cutout
+    calls: list[tuple[int, int]] = []
+
+    def fake(img):
+        calls.append(img.size)
+        rgb = img.convert("RGB")
+        diff = ImageChops.difference(rgb, Image.new("RGB", rgb.size, rgb.getpixel((0, 0)))).convert("L")
+        return diff.point(lambda v: 255 if v > 30 else 0)
+
+    monkeypatch.setattr(cutout, "segment", fake)
+    return calls
 
 
 @pytest.fixture(autouse=True)
@@ -150,7 +181,7 @@ class FakeImmich:
 
     def thumb(self, request, aid):
         self.thumb_params.append(dict(request.url.params))
-        return httpx.Response(200, content=jpeg(self.assets[aid]["colour"]), headers={"content-type": "image/jpeg"})
+        return httpx.Response(200, content=self.assets[aid].get("image") or jpeg(self.assets[aid]["colour"]), headers={"content-type": "image/jpeg"})
 
 
 class FakeLLM:

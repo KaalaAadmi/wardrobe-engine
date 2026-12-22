@@ -4,13 +4,10 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import date
-from pathlib import Path
 
-from PIL import Image
-
-from . import catalogue, db, immich
+from . import catalogue, cutout, db
 from .config import get_settings
-from .imaging import collage, crop_box, open_image
+from .imaging import collage
 from .llm import call_stage
 from .models import Outfit, OutfitsResult
 from .prompts import blocks
@@ -115,20 +112,10 @@ def _label(i: dict) -> str:
     return f"{i['id']} {i.get('name', '')}".strip()
 
 
-async def item_image(i: dict) -> Image.Image | None:
-    if i.get("asset_id"):
-        checksum = await db.pool().fetchval("SELECT checksum FROM album_assets WHERE asset_id=$1", i["asset_id"])
-        data = await immich.preview(i["asset_id"], checksum or "")
-        return crop_box(open_image(data), i.get("box"))
-    if i.get("product_image") and Path(i["product_image"]).exists():
-        return open_image(Path(i["product_image"]).read_bytes())
-    return None
-
-
 async def make_collage(o: Outfit, by_id: dict[str, dict]) -> str:
     tiles = []
     for iid in o.item_ids():
-        img = await item_image(by_id[iid])
+        img = await cutout.item_image(by_id[iid])
         if img is not None:
             tiles.append((img, _label(by_id[iid])))
     png = collage(tiles, title=f"{o.rank}. {o.name}")

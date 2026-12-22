@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     auto_accept_confidence: float = 0.7
     max_candidate_images: int = 6
 
+    cutout_model: str = "birefnet-general"  # a local rembg model; its weights are baked into the image
+
     # Fetcher (outside content: every URL goes through app.safefetch)
     fetch_blocked_domains: Annotated[list[str], NoDecode] = []
     browserless_url: str = ""
