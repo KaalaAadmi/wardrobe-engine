@@ -75,7 +75,7 @@ The first run is the same flow with every photo "new". When the sync finishes, t
 3. **Season** from the date and hemisphere. In Dublin: Dec–Feb winter, Mar–May spring, Jun–Aug summer, Sep–Nov autumn.
 4. Call **`outfits.md`** on the local **text** model. No images are needed: the catalogue carries the visual detail, which keeps this fast.
 5. **Validate:** every ID exists, is `active` and fits its slot (a top in `top`, shoes in `shoes`). On failure, retry once with the errors appended. Drop any outfit that still fails.
-6. **Render** in the original format, plus a **collage** for the top 1–2 outfits. The collage is item crops pulled from Immich using each item's `box`, stitched with Pillow.
+6. **Render** in the original format, plus a **collage** for the top outfits (`collages`, 0 to 5, default 2): a 1080 × 1350 flat-lay of the cut-outs arranged by slot (layers behind and beside the top, bottom below, shoes at the foot, accessories to one side), each with a soft shadow, on `COLLAGE_BACKGROUND`. An item without a cut-out shows its crop in a rounded frame. `COLLAGE_LABELS=true` adds the outfit's name. Collages are served only with the bearer token.
 
    > **1. Olive and ecru, rain-ready**
    > Top: T-004 ecru boxy tee · Layer: L-002 olive overshirt → L-005 navy wax jacket · Bottom: B-001 dark straight jeans · Shoes: S-003 black leather low-tops
@@ -136,6 +136,7 @@ Everything returns JSON. Most responses include a ready-to-post `text` field in 
 | POST | `/items/{id}/resolve` | `{"action": "accept\|same\|discard", "target": "L-003"}` | Settle a pending item. `target` defaults to its `possible_same_as`. |
 | GET | `/gaps` | `?force=false` | Latest gap report. Regenerates only if the catalogue changed. |
 | POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2}` | 3–5 ranked outfits, with collage URLs under `/files/collages/`. Only `occasion` is required. |
+| GET | `/files/collages/{name}` | | A collage PNG (Bearer token needed). |
 | POST | `/wears` | `{"item_ids": ["T-001","B-001"], "occasion": "date"}` | Log what you wore. |
 | POST | `/buy-check` | `{"url": "...", "image_urls": ["discord cdn url"], "images_b64": [], "note": "€79"}` | First-pass verdict (`review: null`, `second_opinion: "available"`). Returns `status: need_images` if the shop can't be read and no photos were sent. |
 | POST | `/buy-check/{id}/second-opinion` | `?again=true` | Cloud review of a stored check: `{id, requested_at, review, text}`. 502 if the reviewer fails or is unset. |

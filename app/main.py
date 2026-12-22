@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -10,7 +11,6 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import buycheck, catalogue, cutout, db, gaps, immich, notify, outfits
@@ -38,7 +38,6 @@ async def lifespan(app: FastAPI):
     s = get_settings()
     s.check_required()  # API_TOKEN and LLM_API_KEY must be set; removed settings must be gone
     s.cache_dir.mkdir(parents=True, exist_ok=True)
-    (s.cache_dir / "collages").mkdir(exist_ok=True)
     await db.connect(s.database_url)
     version = await immich.server_version()
     if version is None:
@@ -66,9 +65,6 @@ async def auth(authorization: str | None = Header(None)) -> None:
 
 
 app = FastAPI(title="Wardrobe Engine", lifespan=lifespan)
-_settings = get_settings()
-_settings.cache_dir.joinpath("collages").mkdir(parents=True, exist_ok=True)
-app.mount("/files/collages", StaticFiles(directory=_settings.cache_dir / "collages"), name="collages")
 
 
 @app.exception_handler(catalogue.NotFound)
@@ -192,6 +188,14 @@ class Wear(BaseModel):
 @app.post("/wears", dependencies=[Depends(auth)])
 async def wear(body: Wear):
     return await outfits.log_wear(body.item_ids, body.occasion, body.date)
+
+
+@app.get("/files/collages/{name:path}", dependencies=[Depends(auth)])
+async def collage_file(name: str):
+    path = get_settings().cache_dir / "collages" / name
+    if not re.fullmatch(r"[0-9a-f]{12}\.png", name) or not path.is_file():  # only our own file names
+        raise catalogue.NotFound("no such collage")
+    return FileResponse(path, media_type="image/png")
 
 
 # ---------- buy or skip ----------

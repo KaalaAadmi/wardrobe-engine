@@ -5,9 +5,11 @@ import logging
 import uuid
 from datetime import date
 
+from PIL import Image
+
 from . import catalogue, cutout, db
 from .config import get_settings
-from .imaging import collage
+from .imaging import flatlay
 from .llm import call_stage
 from .models import Outfit, OutfitsResult
 from .prompts import blocks
@@ -101,7 +103,7 @@ async def generate(occasion: str, location: str | None = None, when: str | None 
     }
     for o in good[:collages]:
         try:
-            out["collages"].append(await make_collage(o, by_id))
+            out["collages"].append(collage_url(await make_collage(o, by_id)))
         except Exception as e:  # noqa: BLE001 - collage is a nice-to-have
             log.warning("collage for outfit %d failed: %s", o.rank, e)
     out["text"] = render(out)
@@ -113,16 +115,26 @@ def _label(i: dict) -> str:
 
 
 async def make_collage(o: Outfit, by_id: dict[str, dict]) -> str:
-    tiles = []
-    for iid in o.item_ids():
-        img = await cutout.item_image(by_id[iid])
-        if img is not None:
-            tiles.append((img, _label(by_id[iid])))
-    png = collage(tiles, title=f"{o.rank}. {o.name}")
-    d = get_settings().cache_dir / "collages"
+    """Save the flat-lay in the collage folder; returns its file name."""
+    pieces = []
+    slots = [("top", [o.top]), ("layer", o.layers), ("bottom", [o.bottom]), ("shoes", [o.shoes]),
+             ("accessory", o.accessories)]
+    for slot, ids in slots:
+        for iid in filter(None, ids):
+            path = await cutout.good(by_id[iid])
+            img = Image.open(path) if path else await cutout.item_image(by_id[iid])
+            if img is not None:
+                pieces.append((slot, img, path is not None))
+    st = get_settings()
+    png = flatlay(pieces, st.collage_background, label=o.name if st.collage_labels else "")
+    d = st.cache_dir / "collages"
     d.mkdir(parents=True, exist_ok=True)
     name = f"{uuid.uuid4().hex[:12]}.png"
     (d / name).write_bytes(png)
+    return name
+
+
+def collage_url(name: str) -> str:
     return f"{get_settings().public_base_url.rstrip('/')}/files/collages/{name}"
 
 

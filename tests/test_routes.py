@@ -5,11 +5,12 @@ import io
 
 import httpx
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from app import catalogue, cutout, db
+from app.imaging import flatlay
 from tests.conftest import IP, jpeg, shape
-from tests.test_flows import COAT, GAPS, SHOP, initial_album
+from tests.test_flows import COAT, GAPS, SHOP, initial_album, outfit
 
 H = {"Authorization": "Bearer test-token"}
 
@@ -233,3 +234,74 @@ def test_model_weights_are_never_downloaded_at_run_time(env, tmp_path, monkeypat
     monkeypatch.setenv("U2NET_HOME", str(tmp_path / "no-weights"))
     with pytest.raises(RuntimeError, match="nothing is downloaded"):
         cutout._model()
+
+
+# ---------- collages ----------
+
+def solid(colour, size=(300, 300), alpha=True) -> Image.Image:
+    return Image.new("RGBA" if alpha else "RGB", size, colour)
+
+
+def box_of(img, colour):
+    """Bounding box of the pixels that are exactly `colour`."""
+    diff = ImageChops.difference(img.convert("RGB"), Image.new("RGB", img.size, colour)).convert("L")
+    return diff.point(lambda v: 255 if v == 0 else 0).getbbox()
+
+
+RED, GREEN, BLUE, PINK, GOLD = (200, 0, 0), (0, 150, 0), (0, 0, 200), (230, 0, 230), (200, 160, 0)
+
+
+def render_flatlay(pieces, **kw) -> Image.Image:
+    return Image.open(io.BytesIO(flatlay(pieces, **{"background": "#F4F0E8", **kw})))
+
+
+def test_flatlay_is_1080x1350_arranged_by_slot_and_never_stretched():
+    img = render_flatlay([("shoes", solid(RED, (400, 200)), True), ("top", solid(GREEN, (300, 360)), True),
+                          ("bottom", solid(BLUE, (300, 700)), True), ("layer", solid(PINK), True),
+                          ("accessory", solid(GOLD), True)])
+    assert img.size == (1080, 1350) and img.convert("RGB").getpixel((0, 0)) == (244, 240, 232)
+    top, bottom, shoes = (box_of(img, c) for c in (GREEN, BLUE, RED))
+    middle = lambda b, axis: (b[axis] + b[axis + 2]) / 2
+    assert middle(top, 1) < middle(bottom, 1) < middle(shoes, 1)
+    assert middle(box_of(img, PINK), 0) < middle(top, 0) < middle(box_of(img, GOLD), 0)
+    for b, ratio in ((shoes, 2.0), (bottom, 300 / 700), (box_of(img, GOLD), 1.0)):
+        assert abs((b[2] - b[0]) / (b[3] - b[1]) - ratio) < 0.03
+
+
+def test_flatlay_frames_a_crop_and_labels_only_when_asked():
+    img = render_flatlay([("top", solid(GREEN, alpha=False), False)])
+    x1, y1, x2, y2 = box_of(img, GREEN)
+    assert img.convert("RGB").getpixel((x1 - 4, (y1 + y2) // 2)) == (255, 255, 255)  # the frame
+    assert img.convert("RGB").getpixel((x1 - 13, y1 - 13)) != (255, 255, 255)        # rounded corner
+    plain = [("top", solid(GREEN), True)]
+    assert flatlay(plain, "#F4F0E8") != flatlay(plain, "#F4F0E8", label="Olive and white")
+
+
+async def test_outfit_collage_uses_cutouts_and_is_served_only_with_the_token(client, fakes, monkeypatch):
+    await initial_album(fakes)
+    await client.patch("/items/T-001", json={"cutout": "use_crop"})  # no cut-out: the crop goes in
+    fakes["llm"].handlers["outfits"] = {"outfits": [outfit(1, "Plain", "T-001", "B-001", "S-001")]}
+    [url] = (await client.post("/outfits", json={"occasion": "date", "collages": 1})).json()["collages"]
+    path = url.removeprefix("http://wardrobe.test")
+    r = await client.get(path)
+    assert r.headers["content-type"] == "image/png" and picture(r).size == (1080, 1350)
+    assert (await client.get(path, headers={"Authorization": ""})).status_code == 401
+
+
+@pytest.mark.parametrize("name", ["%2e%2e%2fsecret.png", "..%2fsecret.png", "%2e%2e/%2e%2e/etc/passwd",
+                                  "%2Fetc%2Fpasswd", "/etc/passwd", "0123456789ab.png%00", "nothere.png"])
+async def test_collage_route_cannot_leave_its_folder(client, name):
+    from app.config import get_settings
+    d = get_settings().cache_dir
+    (d / "collages").mkdir(parents=True, exist_ok=True)
+    (d / "secret.png").write_bytes(b"secret")
+    r = await client.get(f"/files/collages/{name}")
+    assert r.status_code == 404 and b"secret" not in r.content and b"root:" not in r.content
+
+
+def test_collage_background_must_be_a_colour(env, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setenv("COLLAGE_BACKGROUND", "warmish")
+    get_settings.cache_clear()
+    with pytest.raises(ValueError, match="warmish"):
+        get_settings()
