@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 import httpx
+import pytest
 
 from app import buycheck, catalogue, gaps, outfits
 from tests.conftest import IP, jpeg
@@ -156,6 +157,30 @@ async def test_outfits_validate_retry_and_render(fakes):
 
     w = await outfits.log_wear(["t-001", "B-001"], "date")
     assert w["item_ids"] == ["T-001", "B-001"]
+
+
+@pytest.mark.parametrize("failing", [0, 1])
+async def test_each_outfit_keeps_its_own_collage_and_item_ids(fakes, monkeypatch, failing):
+    await initial_album(fakes)
+    names = ["First", "Second"]
+    fakes["llm"].handlers["outfits"] = {"outfits": [
+        outfit(1, names[0], "T-001", "B-001", "S-001", ["L-001", "L-002"]),
+        outfit(2, names[1], "T-002", "B-001", "S-001")], "rejected": []}
+    real = outfits.make_collage
+
+    async def flaky(o, by_id):
+        if o.name == names[failing]:
+            raise OSError("forced")
+        return await real(o, by_id)
+
+    monkeypatch.setattr(outfits, "make_collage", flaky)
+    first = await outfits.generate("date", when="tonight")
+    assert [o["item_ids"] for o in first["outfits"]] == [["T-001", "L-001", "L-002", "B-001", "S-001"],
+                                                        ["T-002", "B-001", "S-001"]]
+    ok = 1 - failing
+    assert len(first["collages"]) == 1
+    assert first["outfits"][ok]["collage"] == first["collages"][0]
+    assert first["outfits"][failing]["collage"] is None
 
 
 SHOP = Path(__file__).with_name("test_units.py").read_text().split('PRODUCT_PAGE = """')[1].split('"""')[0]

@@ -132,7 +132,8 @@ async def _suggest(asked: dict, wx: dict, source: str, collages: int, previous: 
     out = {
         "request": request,
         "weather": wx,
-        "outfits": [{**o.model_dump(), "items": {i: _label(by_id[i]) for i in o.item_ids()}} for o in good],
+        "outfits": [{**o.model_dump(), "items": {i: _label(by_id[i]) for i in o.item_ids()},
+                     "item_ids": o.item_ids(), "collage": None} for o in good],
         "rejected": [r.model_dump() for r in result.rejected],
         "dropped": problems,
         "collages": [],
@@ -141,7 +142,8 @@ async def _suggest(asked: dict, wx: dict, source: str, collages: int, previous: 
     for n, o in enumerate(good[:collages]):
         try:
             files[n] = await make_collage(o, by_id)
-            out["collages"].append(collage_url(files[n]))
+            url = out["outfits"][n]["collage"] = collage_url(files[n])
+            out["collages"].append(url)
         except Exception as e:  # noqa: BLE001 - collage is a nice-to-have
             log.warning("collage for outfit %d failed: %s", o.rank, e)
 
