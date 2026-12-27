@@ -6,3 +6,4 @@ pydantic==2.13.5
 pydantic-settings==2.16.4
 apscheduler==3.11.3
 pillow==13.0.0
+rembg[cpu]==2.0.95

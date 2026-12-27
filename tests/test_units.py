@@ -1,3 +1,10 @@
+
+import os
+from pathlib import Path
+import pytest
+from app.config import get_settings
+from app.prompts import system_prompt
+from tests.conftest import NO_PROMPTS
 from datetime import date
 
 from app.fetcher import parse_jsonld, parse_opengraph
@@ -80,3 +87,11 @@ def test_opengraph_fallback():
     page = '<meta content="https://cdn/x.jpg" property="og:image"><meta property="og:title" content="Tee &amp; co">'
     product, cws = parse_opengraph(page, "https://shop.test")
     assert product["name"] == "Tee & co" and cws[0].image_url == "https://cdn/x.jpg"
+
+
+def test_the_real_prompts_are_unreachable(env):
+    stand_in = get_settings().prompts_dir
+    assert not Path(NO_PROMPTS).exists() and str(stand_in) == os.environ["PROMPTS_DIR"] != NO_PROMPTS
+    (stand_in / "profile.md").unlink()
+    with pytest.raises(FileNotFoundError):  # no falling back to prompts/
+        system_prompt("outfits")

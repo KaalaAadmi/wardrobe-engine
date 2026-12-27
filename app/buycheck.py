@@ -1,6 +1,7 @@
-"""Buy or skip: local first pass, cloud second opinion, and the 'bought' follow-up."""
+"""Buy or skip: local first pass, cloud second opinion on request, and the 'bought' follow-up."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from pathlib import Path
@@ -8,11 +9,12 @@ from pathlib import Path
 from . import catalogue, db, fetcher, gaps, safefetch
 from .config import get_settings
 from .imaging import to_jpeg
-from .llm import LLMError, call_stage
+from .llm import call_stage
 from .models import BuyResult, ReviewResult
 from .prompts import blocks, untrusted
 
 log = logging.getLogger(__name__)
+_review_lock = asyncio.Lock()  # a double tap must not pay for two reviews
 
 NEED_IMAGES = ("Couldn't read that page{why}. Send me screenshots of the colours you're considering "
                "(one per colour) and I'll judge those.")
@@ -125,19 +127,12 @@ async def check(url: str | None = None, image_urls: list[str] | None = None,
     first = await call_stage("buy_or_skip", base, BuyResult, role="vision", images=images, temperature=0.3)
     pairs_check = check_pairs(first, by_id)
 
-    review, review_error = None, None
-    try:
-        review = await call_stage(
-            "buy_review", base + "\n\n" + blocks(first_pass=first.model_dump(), pairs_check=pairs_check),
-            ReviewResult, role="review", images=images, temperature=0.2)
-    except LLMError as e:
-        review_error = str(e)
-        log.warning("second opinion unavailable: %s", e)
+    review_input = base + "\n\n" + blocks(first_pass=first.model_dump(), pairs_check=pairs_check)
 
     row = await db.pool().fetchrow(
-        """INSERT INTO buy_checks (url, note, product, colourways, first_pass, review)
+        """INSERT INTO buy_checks (url, note, product, colourways, first_pass, review_input)
            VALUES ($1,$2,$3,$4,$5,$6) RETURNING id""",
-        url, note, product, colourways, first.model_dump(), review.model_dump() if review else None)
+        url, note, product, colourways, first.model_dump(), review_input)
     check_id = row["id"]
     d = get_settings().cache_dir / "buy"
     d.mkdir(parents=True, exist_ok=True)
@@ -155,8 +150,8 @@ async def check(url: str | None = None, image_urls: list[str] | None = None,
         "notes": notes,
         "first_pass": first.model_dump(),
         "pairs_check": pairs_check,
-        "review": review.model_dump() if review else None,
-        "review_error": review_error,
+        "review": None,
+        "second_opinion": "available",
     }
     out["text"] = render(out, by_id)
     return out
@@ -172,7 +167,7 @@ def _lab(iid: str | None, by_id: dict[str, dict]) -> str:
 
 
 def render(out: dict, by_id: dict[str, dict]) -> str:
-    f, r = out["first_pass"], out["review"]
+    f = out["first_pass"]
     verdict = f["verdict"].replace("_", " ")
     head = f"**Verdict: {verdict}" + (f" {f['condition']}" if f["verdict"] == "BUY_ONLY_IF" and f["condition"] else "") + "**"
     pick = f["colourway"].get("pick")
@@ -203,18 +198,40 @@ def render(out: dict, by_id: dict[str, dict]) -> str:
         lines.append(f"Look for: {f['buy_instead']}")
     if f.get("unassessed_colours"):
         lines.append("Couldn't see: " + ", ".join(f["unassessed_colours"]))
-    lines.append("")
-    if r is None:
-        lines.append(f"_Second opinion unavailable ({(out.get('review_error') or '')[:120]})._")
-    elif r["agree"]:
-        lines.append(f"**Second opinion: agrees.** {r['reason']}")
-    else:
-        rv = r["verdict"].replace("_", " ") + (f" {r['condition']}" if r["verdict"] == "BUY_ONLY_IF" and r["condition"] else "")
-        lines.append(f"**Second opinion disagrees → {rv}**" + (f" · {r['colourway']}" if r.get("colourway") else ""))
-        lines.append(r["reason"])
-        lines += [f"· {c}" for c in r["corrections"]]
-        lines.append("You're the tiebreaker.")
+    lines += ["", "_Second opinion available if you ask._"]
     return "\n".join(lines).strip()
+
+
+def render_review(r: dict) -> str:
+    if r["agree"]:
+        return f"**Second opinion: agrees.** {r['reason']}"
+    rv = r["verdict"].replace("_", " ") + (f" {r['condition']}" if r["verdict"] == "BUY_ONLY_IF" and r["condition"] else "")
+    lines = [f"**Second opinion disagrees → {rv}**" + (f" · {r['colourway']}" if r.get("colourway") else ""),
+             r["reason"], *[f"· {c}" for c in r["corrections"]], "You're the tiebreaker."]
+    return "\n".join(lines)
+
+
+async def second_opinion(check_id: int, again: bool = False) -> dict:
+    """The cloud review of a stored check. The latest stored one is returned unless `again`."""
+    async with _review_lock:
+        check_row = await db.pool().fetchrow("SELECT * FROM buy_checks WHERE id=$1", check_id)
+        if not check_row:
+            raise catalogue.NotFound(f"no buy check {check_id}")
+        row = None if again else await db.pool().fetchrow(
+            "SELECT requested_at, review FROM second_opinions WHERE check_id=$1 ORDER BY id DESC LIMIT 1", check_id)
+        if row is None:
+            paths = [Path(p) for p in check_row["images"]]
+            if not check_row["review_input"] or not paths or not all(p.exists() for p in paths):
+                raise catalogue.BadRequest("that check's inputs weren't kept; run the buy-check again")
+            review = (await call_stage("buy_review", check_row["review_input"], ReviewResult, role="review",
+                                       images=[p.read_bytes() for p in paths], temperature=0.2)).model_dump()
+            async with db.pool().acquire() as conn, conn.transaction():
+                row = await conn.fetchrow(
+                    "INSERT INTO second_opinions (check_id, review) VALUES ($1,$2) RETURNING requested_at, review",
+                    check_id, review)
+                await conn.execute("UPDATE buy_checks SET review=$2 WHERE id=$1", check_id, review)
+    return {"id": check_id, "requested_at": row["requested_at"].isoformat(), "review": row["review"],
+            "text": render_review(row["review"])}
 
 
 async def decide(check_id: int, decision: str, colour: str | None = None) -> dict:
@@ -248,7 +265,8 @@ async def decide(check_id: int, decision: str, colour: str | None = None) -> dic
     product = row["product"] or {}
     # OWNER_NOTE is ground truth, so it carries only what you chose; the shop's words go in a fenced block.
     note = ("I bought this" + (f", in the colour labelled \"{_label(wanted, 40)}\"" if wanted else "")
-            + ". This is the shop's product shot: leave top_length and hem_break unknown.")
+            + ". This is the shop's product shot: leave top_length and hem_break unknown."
+            " If a person is wearing it, photo_type is on_body.")
     shop = {k: product[k] for k in ("name", "brand", "material", "description") if product.get(k)}
     result = await catalogue.catalogue_photo(img_path.read_bytes(), note, shop_content=shop or None)
     if not result.items:
@@ -256,7 +274,22 @@ async def decide(check_id: int, decision: str, colour: str | None = None) -> dic
     best = max(result.items, key=lambda i: i.confidence).model_copy(update={"possible_same_as": None, "box": None})
     async with db.pool().acquire() as conn, conn.transaction():
         new_id = await catalogue.insert_item(conn, best, asset_id=None, source="purchase", status="active",
-                                             product_image=str(img_path))
+                                             product_image=str(img_path), photo_type=result.photo_type)
         await conn.execute("UPDATE buy_checks SET decision='bought', item_id=$2 WHERE id=$1", check_id, new_id)
     return {"decision": "bought", "item": await catalogue.get_item(new_id),
             "text": f"Added as {new_id}. Add a photo of it to the wardrobe album and I'll link it on the next sync."}
+
+
+async def history(limit: int) -> dict:
+    """Past checks, newest first. No images and no full model output."""
+    checks = await db.pool().fetch("SELECT * FROM buy_checks ORDER BY id DESC LIMIT $1", limit)
+    opinions = await db.pool().fetch(
+        "SELECT check_id, requested_at, review FROM second_opinions WHERE check_id = ANY($1::int[]) ORDER BY id",
+        [c["id"] for c in checks])
+    return {"checks": [{
+        "id": c["id"], "created_at": c["created_at"].isoformat(), "url": c["url"], "note": c["note"],
+        "product_name": (c["product"] or {}).get("name"), "first_verdict": (c["first_pass"] or {}).get("verdict"),
+        "second_opinions": [{"requested_at": o["requested_at"].isoformat(), "verdict": o["review"].get("verdict"),
+                             "agree": o["review"].get("agree")} for o in opinions if o["check_id"] == c["id"]],
+        "decision": c["decision"], "item_id": c["item_id"],
+    } for c in checks]}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "permissions": {
+    "ask": ["Bash(git push *)"],
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.local)",
+      "Read(./**/.env.local)",
+      "Read(./**/client_secret_*.json)",
+      "Read(./**/*.p8)",
+      "Read(~/.ssh/**)",
+      "Bash(git push --force *)",
+      "Bash(git push -f *)",
+      "Bash(git add .)",
+      "Bash(git add -A *)",
+      "Bash(git add --all *)",
+      "Bash(tailscale *)",
+      "Bash(ssh *)",
+      "Read(./prompts/**)"
+    ]
+  }
+}

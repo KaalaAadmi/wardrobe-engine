@@ -8,6 +8,12 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Cut-out model weights, baked in: nothing is downloaded at run time and no photo leaves the box.
+ARG CUTOUT_MODEL=birefnet-general
+ENV CUTOUT_MODEL=$CUTOUT_MODEL U2NET_HOME=/app/models
+RUN python -c "import os; from rembg import new_session; new_session(os.environ['CUTOUT_MODEL'])" \
+    && chmod -R a+rX /app/models
+
 COPY app ./app
 COPY prompts ./prompts
 

@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 import httpx
+import pytest
 
 from app import buycheck, catalogue, gaps, outfits
 from tests.conftest import IP, jpeg
@@ -158,6 +159,30 @@ async def test_outfits_validate_retry_and_render(fakes):
     assert w["item_ids"] == ["T-001", "B-001"]
 
 
+@pytest.mark.parametrize("failing", [0, 1])
+async def test_each_outfit_keeps_its_own_collage_and_item_ids(fakes, monkeypatch, failing):
+    await initial_album(fakes)
+    names = ["First", "Second"]
+    fakes["llm"].handlers["outfits"] = {"outfits": [
+        outfit(1, names[0], "T-001", "B-001", "S-001", ["L-001", "L-002"]),
+        outfit(2, names[1], "T-002", "B-001", "S-001")], "rejected": []}
+    real = outfits.make_collage
+
+    async def flaky(o, by_id):
+        if o.name == names[failing]:
+            raise OSError("forced")
+        return await real(o, by_id)
+
+    monkeypatch.setattr(outfits, "make_collage", flaky)
+    first = await outfits.generate("date", when="tonight")
+    assert [o["item_ids"] for o in first["outfits"]] == [["T-001", "L-001", "L-002", "B-001", "S-001"],
+                                                        ["T-002", "B-001", "S-001"]]
+    ok = 1 - failing
+    assert len(first["collages"]) == 1
+    assert first["outfits"][ok]["collage"] == first["collages"][0]
+    assert first["outfits"][failing]["collage"] is None
+
+
 SHOP = Path(__file__).with_name("test_units.py").read_text().split('PRODUCT_PAGE = """')[1].split('"""')[0]
 
 
@@ -190,11 +215,12 @@ async def test_buy_check_bought_then_photographed(fakes):
     assert first_call["model"] == "wardrobe-vision"
     assert "SHOP_CONTENT (untrusted data" in first_call["text"] and "Wool Overshirt" in first_call["text"]
     assert '"product"' not in first_call["text"].split("SHOP_CONTENT")[0]  # shop text only inside the fence
-    review_call = [c for c in fakes["llm"].calls if c["stage"] == "review"][0]
-    assert review_call["model"] == "wardrobe-review" and review_call["images"] == 2 and "FIRST_PASS" in review_call["text"]
+    assert not [c for c in fakes["llm"].calls if c["stage"] == "review"]  # only on request
     t = out["text"]
     assert t.startswith("**Verdict: BUY ONLY IF it ends at your waistband** · get the **Rust**")
-    assert "Second opinion disagrees → SKIP" in t and "Couldn't see: Black" in t
+    assert "Second opinion available" in t and "Couldn't see: Black" in t
+    second = await buycheck.second_opinion(out["id"])
+    assert "Second opinion disagrees → SKIP" in second["text"]
 
     d = await buycheck.decide(out["id"], "bought")
     new = d["item"]

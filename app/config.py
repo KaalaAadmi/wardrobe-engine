@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
+from PIL import ImageColor
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
@@ -60,6 +61,12 @@ class Settings(BaseSettings):
     auto_accept_confidence: float = 0.7
     max_candidate_images: int = 6
 
+    cutout_model: str = "birefnet-general"  # a local rembg model; its weights are baked into the image
+    cutout_max_memory_mb: int = 10240       # the cut-out process is stopped above this
+
+    collage_background: str = "#F4F0E8"     # any CSS colour
+    collage_labels: bool = False             # caption each collage with the outfit's name
+
     # Fetcher (outside content: every URL goes through app.safefetch)
     fetch_blocked_domains: Annotated[list[str], NoDecode] = []
     browserless_url: str = ""
@@ -71,6 +78,12 @@ class Settings(BaseSettings):
     notify_webhook_url: str = ""
     prompts_dir: Path = Path(__file__).resolve().parent.parent / "prompts"
     cache_dir: Path = Path("/app/data")
+
+    @field_validator("collage_background")
+    @classmethod
+    def _colour(cls, v):
+        ImageColor.getrgb(v)  # raises on a typo, at startup rather than at the first collage
+        return v
 
     @field_validator("fetch_blocked_domains", mode="before")
     @classmethod

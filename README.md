@@ -11,7 +11,7 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
 | "Check today's date / assume typical Dublin weather" | The code adds the date, season and a **live forecast** (Open-Meteo) for the place and time. |
 | "Open the link and look at every colour" | A fetcher pulls the product page, its colourways and their images before the model sees anything. |
 | One big prompt with three modes | `profile.md` plus one prompt per stage, each returning JSON. The code validates item IDs and formats the reply. |
-| One opinion | Buy/skip runs on the local model, then a cloud model reviews it as the **second opinion**. |
+| One opinion | Buy/skip runs on the local model. When you ask, a cloud model reviews it as the **second opinion**. |
 
 ## Architecture
 
@@ -30,16 +30,20 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
                                  ┌──────────────┴──────────────┐
                                  ▼                             ▼
                   wardrobe-vision / wardrobe-text        wardrobe-review
-                  Qwen4 on the AI box (llama-swap)       cloud reviewer (buy/skip only)
+                  Qwen4 on the AI box (llama-swap)       cloud reviewer (only when asked)
 ```
 
-- **Your wardrobe photos never leave the house.** Catalogue and outfit calls go to `wardrobe-vision` / `wardrobe-text`, which LiteLLM routes to the AI box with no fallback. The reviewer only gets the text catalogue plus the shop's product images.
-- Cloud spend is buy/skip reviews only, capped by the `wardrobe` key's LiteLLM budget.
+- **Your wardrobe photos never leave the house.** Catalogue and outfit calls go to `wardrobe-vision` / `wardrobe-text`, which LiteLLM routes to the AI box with no fallback. The reviewer is only called when you ask; it gets your profile, the text catalogue and the shop's product images (plus any photos you sent with that check).
+- Cloud spend is the second opinions you ask for, capped by the `wardrobe` key's LiteLLM budget.
 - `FALLBACK_MODEL` (empty by default) names a LiteLLM route to retry the local stages on if their route fails. Your own photos would then go wherever that route goes, so leave it empty unless you mean it.
 
 ## Flow 1: catalogue sync (replaces "send batches, say all done")
 
-**Triggers:** a schedule (`SYNC_CRON`, default every 6 h), the `sync wardrobe` command, and automatically after you say "bought" on a verdict.
+**Triggers:** a schedule (`SYNC_CRON`), the `sync wardrobe` command, and automatically after you say "bought" on a verdict.
+
+**Set `SYNC_CRON=*/15 * * * *`** so a photo you add to the album is ready within about 15 minutes (plus the cataloguing and cut-out time). The built-in default is every 6 h. A run with nothing new only lists the album: no model calls, no cut-outs. A scheduled run posts to `NOTIFY_WEBHOOK_URL` only when something changed or failed, so a photo that keeps failing is reported on every run until you fix or remove it.
+
+There's no webhook to use instead: Immich v3 has a webhook action in its workflows, but no released "added to album" trigger to fire it ([immich#30524](https://github.com/immich-app/immich/pull/30524) was still open on 23 December 2026).
 
 1. **List the album.** `GET /api/albums/{WARDROBE_ALBUM_ID}` checks the album exists (in Immich v3 it no longer returns assets), then `POST /api/search/metadata` with `filter.albumIds.any` and `withExif` pages through the photos by cursor. Servers before v3.2 get the older `albumIds`/`page` form. Each photo's change key is its checksum plus thumbhash, so an edit made in Immich counts as a change.
 2. **Diff** against the `album_assets` table:
@@ -52,9 +56,10 @@ The Wardrobe Engine prompt, turned into a service on the K8 Plus. Your wardrobe 
    - call **`catalogue.md`** on the local vision model, with `EXISTING_ITEMS` (active + pending purchases)
    - validate the JSON (schema-constrained output plus Pydantic), retrying once if it fails
    - **the code assigns IDs**: `T-` tops, `B-` bottoms, `L-` layers, `S-` shoes, `A-` accessories
-4. **Auto-accept vs. ask.** An item goes straight to `active` unless it has `confidence < AUTO_ACCEPT_CONFIDENCE` (0.7) or a `possible_same_as`. Those land as `pending`. Items whose fit can't be judged (`top_length` / `rise` / `leg` unknown, which is normal for flat lays) still go `active`, and the report lists them so you can add an on-body photo or an Immich note.
-5. **Report back in chat:** "Added 7 (T-012…S-004). 2 need a look:", then `same <id>` / `accept <id>` / `discard <id>` for each pending item. Corrections like `T-014 colour: navy` go into `overrides`, which always win over model output and survive re-syncs. Scheduled syncs post this report to `NOTIFY_WEBHOOK_URL` (only when something changed, failed or needs a look).
-6. If anything changed, **re-run `gaps.md`** and include the gap list in the same message.
+4. **Cut-out.** Made once, when a photo is added to the album or edited (or on `redo`), then reused: collages, `GET /items/{id}/photo` and "another set" read the stored file, and no request runs the model (an item without a cut-out shows its crop). After the sync has replied (and, for scheduled syncs, posted its report), the items are cut out one at a time in a child process (`rembg` on the CPU, `CUTOUT_MODEL`) that exits after the batch, and saved as transparent PNGs in the cache volume (`~/volumes/wardrobe/cutouts/` on the box, `/app/data/cutouts/` in the container), keyed by the photo's checksum and the item's box. If the child dies or uses more than `CUTOUT_MAX_MEMORY_MB`, that item keeps its crop (`use_crop`) until you `redo` it or edit its photo; the API keeps serving. Photos catalogued as `on_body` (mirror selfies) or `mixed` are never cut out: the item uses its plain crop. So does one whose mask looks wrong. A failed cut-out never fails the sync and is retried next time. `PATCH /items/{id}` with `{"cutout": "use_crop"}` or `{"cutout": "redo"}` overrides it.
+5. **Auto-accept vs. ask.** An item goes straight to `active` unless it has `confidence < AUTO_ACCEPT_CONFIDENCE` (0.7) or a `possible_same_as`. Those land as `pending`. Items whose fit can't be judged (`top_length` / `rise` / `leg` unknown, which is normal for flat lays) still go `active`, and the report lists them so you can add an on-body photo or an Immich note.
+6. **Report back in chat:** "Added 7 (T-012…S-004). 2 need a look:", then `same <id>` / `accept <id>` / `discard <id>` for each pending item. Corrections like `T-014 colour: navy` go into `overrides`, which always win over model output and survive re-syncs. Scheduled syncs post this report to `NOTIFY_WEBHOOK_URL` (only when something changed or failed).
+7. If anything changed, **re-run `gaps.md`** and include the gap list in the same message.
 
 The first run is the same flow with every photo "new". When the sync finishes, that's your "all done".
 
@@ -74,14 +79,17 @@ The first run is the same flow with every photo "new". When the sync finishes, t
 3. **Season** from the date and hemisphere. In Dublin: Dec–Feb winter, Mar–May spring, Jun–Aug summer, Sep–Nov autumn.
 4. Call **`outfits.md`** on the local **text** model. No images are needed: the catalogue carries the visual detail, which keeps this fast.
 5. **Validate:** every ID exists, is `active` and fits its slot (a top in `top`, shoes in `shoes`). On failure, retry once with the errors appended. Drop any outfit that still fails.
-6. **Render** in the original format, plus a **collage** for the top 1–2 outfits. The collage is item crops pulled from Immich using each item's `box`, stitched with Pillow.
+6. **Render** in the original format, plus a **collage** for the top outfits (`collages`, 0 to 5, default 2): a 1080 × 1350 flat-lay of the cut-outs arranged by slot (layers behind and beside the top, bottom below, shoes at the foot, accessories to one side), each with a soft shadow, on `COLLAGE_BACKGROUND`. An item without a cut-out shows its crop in a rounded frame. `COLLAGE_LABELS=true` adds the outfit's name. Collages are served only with the bearer token.
 
    > **1. Olive and ecru, rain-ready**
    > Top: T-004 ecru boxy tee · Layer: L-002 olive overshirt → L-005 navy wax jacket · Bottom: B-001 dark straight jeans · Shoes: S-003 black leather low-tops
    > **Why it works:** ecru at the neck gives contrast; dark jeans + black shoes make one long leg line.
    > **Occasion/weather fit:** smart enough for a date; the wax jacket covers the 70% rain after 8pm.
 
-7. Buttons: *Wearing #1* / *#2* … log to `wear_log`, which feeds `RECENTLY_WORN` and gap analysis `WEAR_STATS`.
+7. **Store the set.** Every set and suggestion is kept (`outfit_sets`, `outfit_suggestions`), with the request and weather it came from and who asked (`source`).
+8. Buttons: *Wearing #1* / *#2* … log to `wear_log` (send the `suggestion_id` so the pick is recorded), which feeds `RECENTLY_WORN` and gap analysis `WEAR_STATS`.
+
+**Another set** (`POST /outfits/{set_id}/another`): same request and stored weather, current wardrobe. No combination (set of item IDs) already shown anywhere in that chain of sets comes back; the code checks it. When nothing new is possible, `text` says so and `outfits` is empty.
 
 **Availability:** `T-003 out` (in the wash, lent) / `T-003 back`. Items that are out are left out of outfit requests.
 
@@ -96,16 +104,16 @@ The first run is the same flow with every photo "new". When the sync finishes, t
    4. Download at most 6 images, one per colourway, and record the model height and size worn if the page states them.
 2. **First pass:** **`buy_or_skip.md`** on the local vision model, with the candidate, images, catalogue and current gaps.
 3. **Code checks:** validate every `pairs` ID and count the outfits that survive. Check `redundant_with` isn't a white item (if it is, drop the redundancy finding).
-4. **Second opinion:** **`buy_review.md`** on `REVIEW_MODEL` (the cloud reviewer), with the same inputs, the first-pass JSON and the pairs check.
+4. **Store the check** (first pass only) and reply. No cloud model is called.
 5. **Render:**
 
    > **Verdict: BUY ONLY IF it hits the waistband on you** · get the **Rust**
    > Fills your #1 gap (warm mid-layer); 5 solid outfits with what you own.
    > · Colour: rust lifts you near the face; skip Stone, too close to your skin at the neck.
    > · Proportion: shot on a 6'1" model where it lands at the hip, so on you it'll cover the seat. Try it on.
-   > **Second opinion: agrees.** *(or: "Disagrees → SKIP: L-003 already does this job…")*
+   > *Second opinion available if you ask.*
 
-   If the two disagree, show both. You're the tiebreaker.
+   **Second opinion, only when you ask** (`POST /buy-check/{id}/second-opinion`): **`buy_review.md`** on `REVIEW_MODEL` (the cloud reviewer), with the profile, the text catalogue and gaps, the shop images (plus any photos you sent with that check), the first-pass JSON and the pairs check, all as stored at check time. Asking again returns the stored review; `?again=true` runs a fresh one, and both are kept. If the two disagree, show both. You're the tiebreaker.
 6. **Follow-up buttons:** *Bought* / *Skipped*.
    - **Bought** catalogues the chosen colourway's product image and adds it straight away as an `active` item (`source = purchase`), so it shows up in outfits immediately (collages use the product image). When you add a real photo to the album, the catalogue step matches it via `PENDING_PURCHASES` → `possible_same_as`. You confirm with `same`, and the purchase item takes over your photo, keeping its ID.
    - Every check is stored in `buy_checks`, so you can ask "what did you say about that jacket last week?" and gap analysis doesn't send you back to something it told you to skip.
@@ -116,7 +124,10 @@ The full schema is in `app/schema.sql` and is applied on startup. The main table
 
 - `items`: one row per physical piece. `attrs` (jsonb) is the normalised catalogue output and `overrides` (jsonb) holds your corrections. The effective item is `attrs` with `overrides` on top. Status is `active | pending | out | retired | merged`, and source is `album | purchase`.
 - `album_assets`: one row per Immich photo, with the checksum and a hash of your note, so edits to either trigger a re-catalogue.
-- `wear_log`, `buy_checks`, `gap_reports`.
+- `wear_log`, `gap_reports`.
+- `buy_checks`: one row per check, with what the reviewer would be sent. `second_opinions`: every review you asked for (`buy_checks.review` is the latest).
+- `outfit_sets`: each set's request, weather, `source` and `previous_set_id`. `outfit_suggestions`: each outfit's rank, fields, `item_ids`, collage file and `chosen_at`.
+- `items.cutout` is `ok`, `use_crop` or `none` (not made yet, or failed).
 
 IDs are assigned by the code (`T-`, `B-`, `L-`, `S-`, `A-` + three digits) and never reused.
 
@@ -130,12 +141,18 @@ Everything returns JSON. Most responses include a ready-to-post `text` field in 
 | POST | `/sync` | | Catalogue sync now. Returns added/updated/retired/pending/fit_unknown/gaps plus `text`. |
 | GET | `/catalogue` | `?format=json\|md&status=active,out,pending` | Catalogue. `md` is the old `ID \| Category \| Item \| Colour \| Fit/cut \| Notes` table. |
 | GET | `/items/{id}` | | One item. |
-| PATCH | `/items/{id}` | `{"overrides": {"colour": "navy"}, "status": "out"}` | Corrections, and status `out` / `back` / `retired`. |
+| PATCH | `/items/{id}` | `{"overrides": {"colour": "navy"}, "status": "out", "cutout": "use_crop\|redo"}` | Corrections, status `out` / `back` / `retired`, and the cut-out override. `redo` replies with `cutout: "none"` and cuts after the reply. |
+| GET | `/items/{id}/photo` | `?kind=cutout\|crop` | `cutout`: the stored PNG with alpha, or the crop (JPEG) when there's no good cut-out. `crop`: JPEG. Long edge ≤ 1280. 404 if the item or its image doesn't exist. |
 | POST | `/items/{id}/resolve` | `{"action": "accept\|same\|discard", "target": "L-003"}` | Settle a pending item. `target` defaults to its `possible_same_as`. |
 | GET | `/gaps` | `?force=false` | Latest gap report. Regenerates only if the catalogue changed. |
-| POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2}` | 3–5 ranked outfits, with collage URLs under `/files/collages/`. Only `occasion` is required. |
-| POST | `/wears` | `{"item_ids": ["T-001","B-001"], "occasion": "date"}` | Log what you wore. |
-| POST | `/buy-check` | `{"url": "...", "image_urls": ["discord cdn url"], "images_b64": [], "note": "€79"}` | Verdict plus second opinion. Returns `status: need_images` if the shop can't be read and no photos were sent. |
+| POST | `/outfits` | `{"occasion": "date", "location": "London", "when": "tomorrow night", "date": "2026-12-20", "start": "19:00", "end": "23:00", "collages": 2, "source": "chat"}` | 3–5 ranked outfits, stored: `set_id` and a `suggestion_id` on each. `source`: `chat\|today\|brief\|screen\|discord`, with collage URLs under `/files/collages/`. Each outfit has `item_ids` and its own `collage` URL (`null` if it has none or it failed); the top-level `collages` lists only those that worked, so don't match it to outfits by position. Only `occasion` is required. |
+| GET | `/files/collages/{name}` | | A collage PNG (Bearer token needed). |
+| POST | `/outfits/{set_id}/another` | `{"source": "discord", "collages": 2}` (body optional) | A new set for the same request, nothing repeated. Same response as `/outfits`. |
+| GET | `/outfit-sets` | `?limit=20` (1–100) | `{sets: [{id, created_at, request, source, previous_set_id, suggestions: [{id, rank, name, item_ids, has_collage, chosen_at}]}]}`, newest first. |
+| POST | `/wears` | `{"item_ids": ["T-001","B-001"], "suggestion_id": 12, "occasion": "date"}` | Log what you wore. With `suggestion_id`, marks it chosen and `item_ids` defaults to its items. |
+| POST | `/buy-check` | `{"url": "...", "image_urls": ["discord cdn url"], "images_b64": [], "note": "€79"}` | First-pass verdict (`review: null`, `second_opinion: "available"`). Returns `status: need_images` if the shop can't be read and no photos were sent. |
+| GET | `/buy-checks` | `?limit=20` (1–100) | `{checks: [{id, created_at, url, note, product_name, first_verdict, second_opinions: [{requested_at, verdict, agree}], decision, item_id}]}`, newest first. |
+| POST | `/buy-check/{id}/second-opinion` | `?again=true` | Cloud review of a stored check: `{id, requested_at, review, text}`. 502 if the reviewer fails or is unset. |
 | POST | `/buy-check/{id}/decision` | `{"decision": "bought\|skipped", "colour": "Rust"}` | Record the outcome. `bought` adds the item. |
 
 Every request except `/health` needs `Authorization: Bearer <API_TOKEN>`. Errors come back as `{"error": "..."}` with 400 / 404 / 502 (502 means the model or Immich failed).
@@ -145,8 +162,11 @@ YETI handles the natural language and maps it onto these endpoints:
 | You say | YETI calls |
 |---|---|
 | "what should I wear tonight, date in town" | `POST /outfits {"occasion": "date", "when": "tonight"}` |
-| "wearing number 1" | `POST /wears` with that outfit's IDs |
+| "wearing number 1" | `POST /wears` with that outfit's `suggestion_id` |
+| "another set" | `POST /outfits/{set_id}/another` |
+| "what did you suggest / say?" | `GET /outfit-sets`, `GET /buy-checks` |
 | "should I get this?" + link or photos | `POST /buy-check` |
+| "get a second opinion" | `POST /buy-check/{id}/second-opinion` |
 | "bought it" / "skipped" (reply to a verdict) | `POST /buy-check/{id}/decision` |
 | "sync my wardrobe" | `POST /sync` |
 | "same L-006" / "accept T-015" / "discard A-004" | `POST /items/{id}/resolve` |
@@ -164,7 +184,7 @@ Every model call goes to LiteLLM (`LLM_BASE_URL`, `http://litellm:4000/v1` on th
 | buy_or_skip | `VISION_MODEL` | `wardrobe-vision` | same | ≤ 6 |
 | gaps | `TEXT_MODEL` | `wardrobe-text` | Qwen4 on the AI box, thinking off, no fallback | none |
 | outfits | `TEXT_MODEL` | `wardrobe-text` | same | none |
-| buy_review | `REVIEW_MODEL` | `wardrobe-review` | a cloud vision model (Gemini Flash for now), no fallback | ≤ 6 |
+| buy_review (only when you ask) | `REVIEW_MODEL` | `wardrobe-review` | a cloud vision model (Gemini Flash for now), no fallback. Receives the profile, the text catalogue and the shop images (plus photos you sent with that check) | ≤ 6 |
 
 - **The key:** a LiteLLM virtual key allowed only the three routes, with a $5 budget (ENV-SETUP.md → wardrobe in `homelab-new`):
   ```bash
@@ -175,7 +195,7 @@ Every model call goes to LiteLLM (`LLM_BASE_URL`, `http://litellm:4000/v1` on th
 - **Replies:** only `message.content` is read. llama.cpp puts any reasoning in `message.reasoning_content`, which is ignored; `<think>` blocks are still stripped as a safety net.
 - **Structured output:** each stage's schema goes out as `response_format` `json_schema`, which llama.cpp turns into a grammar. The schema sent is flattened for llama.cpp's converter: every `$ref` inlined (no `$defs`, so no cycles), objects closed with `additionalProperties: false`, and only keywords the converter honours (it silently ignores the rest), so the grammar enforces the enums, the 1–5 formality range and the three-gap cap. If a route rejects `json_schema`, the client retries once with `json_object`. Off-list enum values are mapped to the closest allowed value, and invalid output gets one retry with the error attached.
 - **Timeouts and retries:** 180 s per call, because the first call after llama-swap loads the model can take a minute. A connection error is retried once; after that, or on a 5xx/429 from LiteLLM, the call fails and the API returns 502. A 4xx (bad key, model not allowed) fails straight away.
-- **`FALLBACK_MODEL`:** empty means off. Set it to a LiteLLM route name to retry the catalogue, buy_or_skip, gaps and outfits stages there when their route fails. **That sends your own wardrobe photos to wherever that route goes, usually a cloud provider.** The reviewer never falls back: if `REVIEW_MODEL` fails or is empty, buy-checks still return and say the second opinion is unavailable.
+- **`FALLBACK_MODEL`:** empty means off. Set it to a LiteLLM route name to retry the catalogue, buy_or_skip, gaps and outfits stages there when their route fails. **That sends your own wardrobe photos to wherever that route goes, usually a cloud provider.** The reviewer never falls back: if `REVIEW_MODEL` fails or is empty, buy-checks are unaffected and the second-opinion route returns 502.
 - **Images:** every image is resized so its long edge is at most 1280 px and re-encoded as JPEG quality 85 before it's sent, and a call carries at most 6. Qwen4 caps an image at about 2,100 tokens, so the largest buy-check stays well inside a 32K request slot.
 - **Temperature:** 0.2 for catalogue, 0.4 for gaps, 0.6 for outfits (you want variety), 0.3 for buy/skip, 0.2 for the review.
 
@@ -219,6 +239,18 @@ The code lives in its own repo; the deployment lives in `homelab-new` (`docker/w
    - The data folder is mounted `:Z` (SELinux on Fedora: without it the container can't write there). `prompts/` is mounted read-only with `:z` from `WARDROBE_SRC`, so edits to `profile.md` apply on the next request without a rebuild, and code-server can still open the folder.
    - **No published port.** YETI calls `http://wardrobe-engine:8000` on `homelab`. For debugging only, uncomment `127.0.0.1:8098:8000` in the compose file (8095 is Music Assistant's).
    - Immich is reached on its published port at `http://host.docker.internal:2283` (`extra_hosts: host-gateway`), like ShotListed.
+**Cut-out model:** the build downloads the `CUTOUT_MODEL` weights into the image (`birefnet-general` is about 1 GB), so it needs internet access; nothing is downloaded after that. To change models, rebuild with `--build-arg CUTOUT_MODEL=<name>`. While cutting out, `birefnet-general` needs several GB of RAM (at least 7.6 GB: that was measured as resident memory on an 8 GB Mac, which leaves out what was compressed or swapped); **on a box short of memory use `birefnet-general-lite`**. `CUTOUT_MAX_MEMORY_MB` (default 10240) caps the cut-out process: keep it above the model's peak, or every item ends up on its crop. The cap hasn't been tried with the real model on Linux, so after deploying, `redo` one item and check that it becomes `ok` and the log has no `CUTOUT_MAX_MEMORY_MB` warning; if it does, raise the cap and `mem_limit` together, or use lite. After raising it or changing model, `redo` the items that were stopped. Give the service a memory limit with room for one cut-out plus the API, and pass the model to the build, in `docker/wardrobe/compose.yaml` (homelab repo):
+
+```yaml
+  wardrobe-engine:
+    build:
+      context: ${WARDROBE_SRC:-${HOME}/projects/wardrobe-engine}
+      args:
+        CUTOUT_MODEL: ${CUTOUT_MODEL:-birefnet-general}   # set CUTOUT_MODEL in .env to switch
+    mem_limit: 11g                                        # CUTOUT_MAX_MEMORY_MB + about 1 GB
+```
+
+After the first sync replies, every item is cut out one at a time in the background, which can take a long while; items show their crop until then.
 7. **First sync:** `docker exec wardrobe-engine sh -c 'curl -s -X POST localhost:8000/sync -H "Authorization: Bearer $API_TOKEN"' | jq -r .text`, then check `GET /catalogue?format=md` the same way. The first run catalogues every photo one at a time on the AI box, so expect a few minutes.
 
 Updating: `cd ~/projects/wardrobe-engine && git pull && cd ~/homelab/docker/wardrobe && docker compose up -d --build`.
@@ -232,15 +264,17 @@ tests/tools/gbnf/build.sh   # optional: builds llama.cpp's schema-to-grammar con
 pytest
 ```
 
-The tests fake LiteLLM, Immich v3, DNS, the shops, Open-Meteo and Discord (respx) and run against real Postgres; outside URLs go through the real fetch guard. They cover the sync lifecycle, outfit validation and collages, buy-check with a disagreeing second opinion, the bought → photographed flow, the LiteLLM client (routing, content-only replies, retry, fallback, json_object fallback, image resizing, removed settings, required token), the fetch guard (private, loopback, link-local, CGNAT/Tailscale and Docker addresses, mapped/NAT64/6to4/Teredo, redirects to private hosts, size caps, deadline, blocked domains, a rebinding resolver, Discord CDN URLs, browserless), the Immich v3 client (filter + cursor paging, the pre-3.2 fallback, edited thumbnails, edits and note changes triggering re-catalogue), and that every stage schema converts with llama.cpp's own converter and uses only keywords it honours.
+The tests fake LiteLLM, Immich v3, DNS, the shops, Open-Meteo and Discord (respx) and run against real Postgres; outside URLs go through the real fetch guard. They cover the sync lifecycle, outfit validation and collages, buy-check with a second opinion on request, cut-outs (with a stand-in for the model, including a child process that dies or passes its memory cap), outfit history and "another set", the bought → photographed flow, the LiteLLM client (routing, content-only replies, retry, fallback, json_object fallback, image resizing, removed settings, required token), the fetch guard (private, loopback, link-local, CGNAT/Tailscale and Docker addresses, mapped/NAT64/6to4/Teredo, redirects to private hosts, size caps, deadline, blocked domains, a rebinding resolver, Discord CDN URLs, browserless), the Immich v3 client (filter + cursor paging, the pre-3.2 fallback, edited thumbnails, edits and note changes triggering re-catalogue), and that every stage schema converts with llama.cpp's own converter and uses only keywords it honours.
 
 ## Files
 
 ```
 app/main.py         FastAPI routes, auth, scheduled sync
 app/catalogue.py    Immich album sync, IDs, corrections, pending/merge
-app/outfits.py      outfit stage, ID/slot validation, chat text, collages, wear log
-app/buycheck.py     buy/skip first pass + second opinion, bought flow
+app/outfits.py      outfit stage, ID/slot validation, chat text, collages, sets, wear log
+app/buycheck.py     buy/skip first pass, second opinion on request, history, bought flow
+app/cutout.py       item crops and transparent cut-outs (rembg)
+app/imaging.py      resizing, crops, the flat-lay collage
 app/fetcher.py      product page → colourways (JSON-LD → OpenGraph → browserless)
 app/safefetch.py    the guard every outside URL goes through
 app/gaps.py         gap analysis, cached by catalogue hash
@@ -251,5 +285,6 @@ app/models.py       Pydantic models for every stage's JSON
 app/notify.py       sync/gap chat text, Discord webhook
 app/schema.sql      Postgres schema
 prompts/*.md        profile + one prompt per stage
+docs/samples/       example collages made from generated shapes
 tests/              pytest suite (tests/tools/gbnf: llama.cpp converter for schema tests)
 ```

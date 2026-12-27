@@ -10,11 +10,12 @@ import json
 import os
 import re
 import socket
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
 import respx
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL", "postgresql://postgres@localhost:54329/wardrobe_test")
 LLM = "http://litellm.test/v1/chat/completions"
@@ -31,10 +32,49 @@ IP = {
 }
 
 
+# Stub prompts: the real prompts/ hold a private profile and are never read by tests. The app's
+# default points at them, so point it nowhere for anything the `env` fixture doesn't cover.
+os.environ["PROMPTS_DIR"] = NO_PROMPTS = "/nonexistent/prompts"
+STAGES = {"catalogue": "catalogue one photo", "gaps": "gap analysis", "outfits": "outfit generator",
+          "buy_or_skip": "buy or skip (first pass)", "buy_review": "buy or skip (second opinion)"}
+
+
 def jpeg(colour=(200, 200, 200), size=(400, 600)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, colour).save(buf, "JPEG")
     return buf.getvalue()
+
+
+def shape(bg=(235, 235, 235), fg=(40, 60, 140), size=(600, 800), rect=(0.2, 0.15, 0.8, 0.85),
+          texture=False) -> bytes:
+    """A generated "garment": a rounded shape on a plain or lightly textured background."""
+    img = Image.new("RGB", size, bg)
+    d = ImageDraw.Draw(img)
+    if texture:
+        for x in range(0, size[0], 12):
+            d.line([(x, 0), (x, size[1])], fill=tuple(v - 12 for v in bg), width=4)
+    w, h = size
+    d.rounded_rectangle([rect[0] * w, rect[1] * h, rect[2] * w, rect[3] * h], radius=40, fill=fg)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=95)
+    return buf.getvalue()
+
+
+@pytest.fixture(autouse=True)
+def segmenter(monkeypatch):
+    """Stands in for the rembg model: foreground is whatever differs from the top-left pixel."""
+    from app import cutout
+    calls: list[tuple[int, int]] = []
+
+    def fake(img):
+        calls.append(img.size)
+        rgb = img.convert("RGB")
+        diff = ImageChops.difference(rgb, Image.new("RGB", rgb.size, rgb.getpixel((0, 0)))).convert("L")
+        return diff.point(lambda v: 255 if v > 30 else 0)
+
+    monkeypatch.setattr(cutout, "segment", fake)
+    monkeypatch.setattr(cutout, "_new_pool", lambda: ThreadPoolExecutor(1))  # in-process, so the fake applies
+    return calls
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +92,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CACHE_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("PUBLIC_BASE_URL", "http://wardrobe.test")
     monkeypatch.setenv("SYNC_CRON", "")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "profile.md").write_text("STUB PROFILE")
+    for stage, heading in STAGES.items():
+        (prompts / f"{stage}.md").write_text(f"# Stage: {heading}\n")
+    monkeypatch.setenv("PROMPTS_DIR", str(prompts))
     from app.config import get_settings
     get_settings.cache_clear()
     yield
@@ -62,7 +108,7 @@ def env(tmp_path, monkeypatch):
 async def pool(env):
     from app import db
     p = await db.connect(TEST_DB)
-    await p.execute("TRUNCATE items, album_assets, wear_log, buy_checks, gap_reports RESTART IDENTITY")
+    await p.execute("TRUNCATE items, album_assets, wear_log, buy_checks, second_opinions, gap_reports, outfit_sets, outfit_suggestions RESTART IDENTITY")
     yield p
     await db.close()
 
@@ -139,7 +185,7 @@ class FakeImmich:
 
     def thumb(self, request, aid):
         self.thumb_params.append(dict(request.url.params))
-        return httpx.Response(200, content=jpeg(self.assets[aid]["colour"]), headers={"content-type": "image/jpeg"})
+        return httpx.Response(200, content=self.assets[aid].get("image") or jpeg(self.assets[aid]["colour"]), headers={"content-type": "image/jpeg"})
 
 
 class FakeLLM:

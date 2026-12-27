@@ -9,7 +9,7 @@ from typing import Any
 
 import asyncpg
 
-from . import db, immich
+from . import cutout, db, immich
 from .config import get_settings
 from .llm import call_stage
 from .models import ATTR_FIELDS, CatalogueItem, CatalogueResult
@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 PREFIX = {"top": "T", "bottom": "B", "layer": "L", "shoes": "S", "accessory": "A"}
 LIVE = ("active", "pending", "out")  # statuses that still count as owned
 _sync_lock = asyncio.Lock()
+_cutout_lock = asyncio.Lock()
 
 
 class NotFound(LookupError):
@@ -37,7 +38,7 @@ def effective(row: asyncpg.Record | dict) -> dict:
     r = dict(row)
     item = {"id": r["id"], **(r.get("attrs") or {}), **(r.get("overrides") or {})}
     for k in ("status", "source", "asset_id", "box", "confidence", "uncertain", "possible_same_as",
-              "merged_into", "product_image"):
+              "merged_into", "product_image", "cutout"):
         item[k] = r.get(k)
     return item
 
@@ -133,14 +134,15 @@ def _initial_status(item: CatalogueItem) -> str:
 
 
 async def insert_item(conn: asyncpg.Connection, item: CatalogueItem, *, asset_id: str | None,
-                      source: str = "album", status: str | None = None, product_image: str | None = None) -> str:
+                      source: str = "album", status: str | None = None, product_image: str | None = None,
+                      photo_type: str | None = None) -> str:
     new_id = await _next_id(conn, item.category)
     await conn.execute(
         """INSERT INTO items (id, asset_id, box, attrs, status, source, confidence, uncertain, possible_same_as,
-                              product_image)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)""",
+                              product_image, photo_type)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)""",
         new_id, asset_id, item.box, _attrs(item), status or _initial_status(item), source, item.confidence,
-        item.uncertain, item.possible_same_as, product_image)
+        item.uncertain, item.possible_same_as, product_image, photo_type)
     return new_id
 
 
@@ -184,7 +186,8 @@ async def _apply_photo(asset: immich.AlbumAsset, note: str, result: CatalogueRes
             if match:
                 r = match.pop(0)
                 await conn.execute(
-                    """UPDATE items SET attrs=$2, box=$3, confidence=$4, uncertain=$5, updated_at=now()
+                    """UPDATE items SET attrs=$2, box=$3, confidence=$4, uncertain=$5, updated_at=now(),
+                           cutout=CASE WHEN cutout_forced THEN 'use_crop' ELSE 'none' END
                        WHERE id=$1""", r["id"], _attrs(it), it.box, it.confidence, it.uncertain)
                 out["updated"].append(r["id"])
             else:
@@ -278,6 +281,19 @@ async def sync(regenerate_gaps: bool = True) -> dict[str, Any]:
         return summary
 
 
+async def make_cutouts() -> None:
+    """Cut out whatever has none yet: new and edited photos, older items, earlier failures.
+
+    Run after a sync has reported, because the model takes a while per item."""
+    async with _cutout_lock:
+        try:
+            for i in await list_items(LIVE):
+                if i["cutout"] == "none":
+                    await cutout.make(i)
+        finally:
+            await cutout.close()
+
+
 # ---------- corrections ----------
 
 async def update_item(item_id: str, overrides: dict | None = None, status: str | None = None) -> dict:
@@ -332,8 +348,11 @@ async def resolve(item_id: str, action: str, target: str | None = None) -> dict:
             row = await conn.fetchrow("SELECT * FROM items WHERE id=$1", item["id"])
             await conn.execute(
                 """UPDATE items SET asset_id=$2, box=$3, attrs=$4, confidence=$5, uncertain=$6, status='active',
+                       cutout_forced = cutout_forced OR $7,
+                       cutout = CASE WHEN cutout_forced OR $7 THEN 'use_crop' ELSE 'none' END,
                        updated_at=now() WHERE id=$1""",
-                tgt_id, row["asset_id"], row["box"], row["attrs"], row["confidence"], row["uncertain"])
+                tgt_id, row["asset_id"], row["box"], row["attrs"], row["confidence"], row["uncertain"],
+                row["cutout_forced"])
         await conn.execute(
             "UPDATE items SET status='merged', merged_into=$2, possible_same_as=NULL, updated_at=now() WHERE id=$1",
             item["id"], tgt_id)
